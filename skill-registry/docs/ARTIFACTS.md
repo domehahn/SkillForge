@@ -69,7 +69,7 @@ skforge webhook add demo https://example.com/hook artifact.published,artifact.pr
 
 ## Governance
 
-Namespace memberships use `reader`, `maintainer`, and `owner` roles. Webhook registrations, promotion history, signature status, scan status, and OCI-compatible descriptors are stored alongside artifact metadata.
+Namespace memberships use `reader`, `publisher`, `maintainer`, `owner` (a chain) and `promoter` (separate; promotes, approves and activates but cannot publish) roles. Signature status and scan status are derived by the server from verified signed evidence and cannot be set by clients; see [TRUST_MODEL.md](TRUST_MODEL.md). Webhook registrations, promotion history and OCI-compatible descriptors are stored alongside artifact metadata.
 
 Webhook delivery currently emits JSON payloads for `artifact.published` and `artifact.promoted` with an `X-SkillForge-Event` header.
 

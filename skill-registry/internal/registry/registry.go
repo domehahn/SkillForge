@@ -12,6 +12,7 @@ import (
 	"github.com/domehahn/sklib/spec"
 	"github.com/skillforge/skill-registry/internal/metadata"
 	"github.com/skillforge/skill-registry/internal/storage"
+	"github.com/skillforge/skill-registry/internal/trust"
 	"github.com/skillforge/skill-registry/internal/validation"
 )
 
@@ -31,6 +32,7 @@ type Registry struct {
 	validator         *validation.Validator
 	logger            *slog.Logger
 	webhookSigningKey []byte
+	now               func() time.Time
 }
 
 // NewRegistry creates a new registry instance. storage may be either
@@ -48,8 +50,12 @@ func NewRegistry(repo *metadata.Repository, storage storage.Backend, validator *
 		validator:         validator,
 		logger:            logger,
 		webhookSigningKey: ephemeralKey,
+		now:               time.Now,
 	}
 }
+
+// SetClock overrides the time source used for key expiry and evidence freshness (tests only).
+func (r *Registry) SetClock(now func() time.Time) { r.now = now }
 
 // SetWebhookSigningKey configures stable deployment-owned webhook key material.
 // When unset, NewRegistry uses a random process-local key suitable only for local development.
@@ -69,8 +75,10 @@ type PublishOptions struct {
 	CreatedBy        string
 	Source           string
 	OverrideMetadata bool
-	SignatureDigest  string
-	Provenance       *metadata.Provenance
+	// ProvenanceEnvelope is an optional DSSE provenance envelope. It is verified
+	// against the namespace's registered keys; the version is only "verified"
+	// when that succeeds, and the publish is refused when it does not.
+	ProvenanceEnvelope *trust.Envelope
 }
 
 // Publish publishes a skill package
@@ -116,10 +124,18 @@ func (r *Registry) Publish(ctx context.Context, namespace, name, version string,
 		return nil, fmt.Errorf("version %s already exists; published versions are immutable", version)
 	}
 
+	provRes, err := r.verifyPublishProvenance(ctx, namespace, name, version, data, opts.ProvenanceEnvelope, opts.CreatedBy)
+	if err != nil {
+		return nil, err
+	}
+
 	// Store package
 	digest, err := r.storage.Store(namespace, name, version, data)
 	if err != nil {
 		return nil, fmt.Errorf("failed to store package: %w", err)
+	}
+	if digest != digestHex(data) {
+		return nil, fmt.Errorf("%w: storage digest does not match uploaded bytes", ErrIntegrity)
 	}
 
 	latest, err := r.calculateLatest(ctx, namespace, name, version)
@@ -160,13 +176,14 @@ func (r *Registry) Publish(ctx context.Context, namespace, name, version string,
 		EntrypointPath:   "SKILL.md",
 		Manifest:         metadata.SkillManifestFromSpec(result.Metadata),
 		ValidationStatus: "valid",
-		SignatureStatus:  "unsigned",
-		SignatureDigest:  opts.SignatureDigest,
-		Provenance:       opts.Provenance,
+		SignatureStatus:  trust.SigUnsigned,
 		Source:           "local",
 	}
-	if opts.SignatureDigest != "" {
-		skillVersion.SignatureStatus = "signed"
+	if provRes != nil {
+		skillVersion.SignatureStatus = trust.SigVerified
+		skillVersion.Trust = versionTrustFrom(provRes, r.now())
+		skillVersion.Provenance = &metadata.Provenance{SourceRepository: provRes.SourceRepository, SourceCommit: provRes.SourceCommit,
+			BuilderIdentity: provRes.Builder, BuildTimestamp: provRes.BuiltAt, PackageDigest: digest}
 	}
 
 	if opts.Source != "" {
@@ -284,7 +301,7 @@ func (r *Registry) mirrorSkillArtifact(ctx context.Context, skill *metadata.Skil
 				MediaType: "application/vnd.skillforge.artifact.manifest.v1+json", Digest: "sha256:" + version.DigestSHA256,
 				Size: version.SizeBytes, ArtifactType: "application/vnd.skillforge.skill.v1",
 			},
-			SignatureStatus: version.SignatureStatus, ScanStatus: "pending", ValidationStatus: version.ValidationStatus,
+			SignatureStatus: version.SignatureStatus, ScanStatus: trust.ScanPending, Trust: version.Trust, ValidationStatus: version.ValidationStatus,
 			Source: version.Source, CreatedBy: actor,
 		}
 		if err := r.repo.CreateArtifactVersion(ctx, artifactVersion); err != nil {
@@ -343,14 +360,39 @@ func (r *Registry) GetVersion(ctx context.Context, namespace, name, version stri
 
 // Download retrieves package data for a version
 func (r *Registry) Download(ctx context.Context, namespace, name, version string) ([]byte, *metadata.SkillVersion, error) {
+	return r.download(ctx, namespace, name, version, false, "")
+}
+
+// DownloadForensic serves yanked or rejected versions to an administrator and audits the access.
+func (r *Registry) DownloadForensic(ctx context.Context, namespace, name, version, actor string) ([]byte, *metadata.SkillVersion, error) {
+	return r.download(ctx, namespace, name, version, true, actor)
+}
+
+func (r *Registry) download(ctx context.Context, namespace, name, version string, forensic bool, actor string) ([]byte, *metadata.SkillVersion, error) {
 	skillVersion, err := r.GetVersion(ctx, namespace, name, version)
 	if err != nil {
 		return nil, nil, err
+	}
+	if !forensic {
+		scan := trust.ScanPending
+		if av, avErr := r.repo.GetArtifactVersion(ctx, metadata.ArtifactKindSkill, namespace, name, skillVersion.Version); avErr == nil && av != nil {
+			scan = av.ScanStatus
+		}
+		if reason := withdrawnReason(skillVersion.SignatureStatus, scan, skillVersion.Yanked); reason != "" {
+			return nil, nil, fmt.Errorf("%w: %s", ErrWithdrawn, reason)
+		}
 	}
 
 	data, err := r.storage.Retrieve(skillVersion.DigestSHA256)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to retrieve package: %w", err)
+	}
+	if digestHex(data) != skillVersion.DigestSHA256 {
+		_ = r.repo.LogAudit(ctx, &metadata.AuditLog{Action: "download.integrity_failure", Namespace: namespace, Name: name, Version: skillVersion.Version, Success: false, Message: "stored bytes do not match recorded digest"})
+		return nil, nil, fmt.Errorf("%w: stored bytes do not match recorded digest", ErrIntegrity)
+	}
+	if forensic {
+		_ = r.repo.LogAudit(ctx, &metadata.AuditLog{Action: "download.forensic", Namespace: namespace, Name: name, Version: skillVersion.Version, Actor: actor, Success: true})
 	}
 
 	if err := r.repo.IncrementDownload(ctx, namespace, name, skillVersion.Version); err != nil {
@@ -386,6 +428,22 @@ func (r *Registry) SetDistTag(ctx context.Context, namespace, name, tag, version
 		return err
 	}
 	if err := validation.ValidateVersion(version); err != nil {
+		return err
+	}
+	av, err := r.repo.GetArtifactVersion(ctx, metadata.ArtifactKindSkill, namespace, name, version)
+	if err != nil {
+		return err
+	}
+	if av == nil {
+		return fmt.Errorf("version not found")
+	}
+	if actor == av.CreatedBy {
+		return fmt.Errorf("%w: %s published this version", ErrSelfPromotion, actor)
+	}
+	if av.SignatureStatus != trust.SigVerified {
+		return fmt.Errorf("tagging requires a server-verified signature (status is %q)", av.SignatureStatus)
+	}
+	if err := r.requireCurrentScanPass(av); err != nil {
 		return err
 	}
 	if err := r.repo.SetDistTag(ctx, namespace, name, tag, version, actor); err != nil {

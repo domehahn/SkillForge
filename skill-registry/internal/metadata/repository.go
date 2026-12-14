@@ -212,7 +212,7 @@ func (r *Repository) migrate() error {
 	}); err != nil {
 		return err
 	}
-	return dbmigrate.Run(r.db, "meta_015_activations", func(tx *sql.Tx) error {
+	if err := dbmigrate.Run(r.db, "meta_015_activations", func(tx *sql.Tx) error {
 		_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS artifact_activations (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			namespace TEXT NOT NULL,
@@ -248,7 +248,10 @@ func (r *Repository) migrate() error {
 		CREATE INDEX IF NOT EXISTS idx_activation_events ON activation_events(activation_id, generation);
 		`)
 		return err
-	})
+	}); err != nil {
+		return err
+	}
+	return dbmigrate.Run(r.db, "meta_016_server_verified_trust", migrateServerVerifiedTrust)
 }
 
 func (r *Repository) applyInitialSchema(tx *sql.Tx) error {
@@ -639,6 +642,9 @@ func (r *Repository) CreateVersion(ctx context.Context, version *SkillVersion) e
 		version.CreatedAt = time.Now()
 	}
 
+	if err := validateInitialTrust(version.SignatureStatus, "pending", version.Trust); err != nil {
+		return err
+	}
 	query := `
 		INSERT INTO skill_versions (
 			skill_id, name, namespace, version, description, digest_sha256, package_type, size_bytes,
@@ -648,14 +654,25 @@ func (r *Repository) CreateVersion(ctx context.Context, version *SkillVersion) e
 		RETURNING id
 	`
 
-	err := r.db.QueryRowContext(ctx, query,
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := tx.QueryRowContext(ctx, query,
 		version.SkillID, version.Name, version.Namespace, version.Version, version.Description,
 		version.DigestSHA256, version.PackageType, version.SizeBytes, version.CreatedAt, version.CreatedBy,
 		string(runtimeJSON), string(agentJSON), version.EntrypointPath, string(manifestJSON),
 		version.ValidationStatus, version.SignatureStatus, version.Source, boolToInt(version.Deprecated),
-	).Scan(&version.ID)
-
-	return err
+	).Scan(&version.ID); err != nil {
+		return err
+	}
+	if version.Trust != nil && version.Trust.SignerKeyID != "" {
+		if err := upsertCreationTrust(ctx, tx, "skill", version.Namespace, version.Name, version.Version, version.Trust); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // GetVersion retrieves a specific version
@@ -698,6 +715,9 @@ func (r *Repository) GetVersion(ctx context.Context, namespace, name, version st
 	json.Unmarshal([]byte(runtimeJSON), &sv.RuntimeCompatibility)
 	json.Unmarshal([]byte(agentJSON), &sv.AgentCompatibility)
 	json.Unmarshal([]byte(manifestJSON), &sv.Manifest)
+	if sv.Trust, err = r.GetVersionTrust(ctx, "skill", sv.Namespace, sv.Name, sv.Version); err != nil {
+		return nil, err
+	}
 
 	return &sv, nil
 }
@@ -749,6 +769,17 @@ func (r *Repository) ListVersions(ctx context.Context, skillID int64) ([]SkillVe
 		json.Unmarshal([]byte(agentJSON), &sv.AgentCompatibility)
 		json.Unmarshal([]byte(manifestJSON), &sv.Manifest)
 		versions = append(versions, sv)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	for i := range versions {
+		t, err := r.GetVersionTrust(ctx, "skill", versions[i].Namespace, versions[i].Name, versions[i].Version)
+		if err != nil {
+			return nil, err
+		}
+		versions[i].Trust = t
 	}
 
 	return versions, nil

@@ -23,6 +23,7 @@ import (
 	"github.com/skillforge/skill-registry/internal/observability"
 	"github.com/skillforge/skill-registry/internal/registry"
 	"github.com/skillforge/skill-registry/internal/storage"
+	"github.com/skillforge/skill-registry/internal/trust/trusttest"
 	"github.com/skillforge/skill-registry/internal/validation"
 )
 
@@ -191,11 +192,17 @@ func TestHA_MultiReplicaConsistency(t *testing.T) {
 	}
 
 	// Step 4: Attach attestation via Replica B
-	attestBody, _ := json.Marshal(map[string]interface{}{
-		"type":      "scan",
-		"digest":    resolveDTO.SHA256,
-		"predicate": map[string]interface{}{"status": "passed", "version": 1, "subject": map[string]interface{}{"sha256": resolveDTO.SHA256}},
-	})
+	signer := trusttest.NewSigner()
+	keyBody, _ := json.Marshal(map[string]string{"public_key": signer.PubB64, "usage": "provenance"})
+	keyReq, _ := http.NewRequest("POST", serverA.URL+"/api/v1/namespaces/ha-ns/keys", bytes.NewReader(keyBody))
+	keyReq.Header.Set("Content-Type", "application/json")
+	keyReq.Header.Set("Authorization", "Bearer "+token.Token)
+	keyResp, err := serverA.Client().Do(keyReq)
+	if err != nil || keyResp.StatusCode != http.StatusCreated {
+		t.Fatalf("Step 4 (register key via A) failed: err=%v", err)
+	}
+	keyResp.Body.Close()
+	attestBody := trusttest.JSON(signer.Provenance(resolveDTO.SHA256))
 	attestReq, _ := http.NewRequest("PUT", serverB.URL+"/api/v1/artifacts/skill/ha-ns/ha-skill/versions/1.0.0/attestations", bytes.NewReader(attestBody))
 	attestReq.Header.Set("Content-Type", "application/json")
 	attestReq.Header.Set("Authorization", "Bearer "+token.Token)
@@ -203,7 +210,7 @@ func TestHA_MultiReplicaConsistency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Step 4 (Attestation via B) failed: %v", err)
 	}
-	if attestResp.StatusCode != http.StatusOK && attestResp.StatusCode != http.StatusCreated {
+	if attestResp.StatusCode != http.StatusOK {
 		t.Fatalf("Step 4 (Attestation via B) failed, status: %v", attestResp.Status)
 	}
 	attestResp.Body.Close()

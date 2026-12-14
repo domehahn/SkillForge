@@ -161,11 +161,19 @@ func (r *Repository) NamespaceStats(ctx context.Context, namespace string) (arti
 }
 
 func (r *Repository) CreateArtifactVersion(ctx context.Context, v *ArtifactVersion) error {
+	if err := validateInitialTrust(v.SignatureStatus, v.ScanStatus, v.Trust); err != nil {
+		return err
+	}
 	manifest, _ := json.Marshal(v.Manifest)
 	lockfile, _ := json.Marshal(v.Lockfile)
 	oci, _ := json.Marshal(v.OCIDescriptor)
 	v.CreatedAt = time.Now()
-	return r.db.QueryRowContext(ctx, `
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := tx.QueryRowContext(ctx, `
 		INSERT INTO artifact_versions (
 			artifact_id, kind, namespace, name, version, digest_sha256, package_type, size_bytes,
 			entrypoint, manifest, lockfile, oci_descriptor, signature_status, scan_status,
@@ -173,7 +181,46 @@ func (r *Repository) CreateArtifactVersion(ctx context.Context, v *ArtifactVersi
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
 	`, v.ArtifactID, v.Kind, v.Namespace, v.Name, v.Version, v.DigestSHA256, v.PackageType,
 		v.SizeBytes, v.Entrypoint, string(manifest), string(lockfile), string(oci),
-		v.SignatureStatus, v.ScanStatus, v.ValidationStatus, v.Source, v.CreatedBy, v.CreatedAt).Scan(&v.ID)
+		v.SignatureStatus, v.ScanStatus, v.ValidationStatus, v.Source, v.CreatedBy, v.CreatedAt).Scan(&v.ID); err != nil {
+		return err
+	}
+	if v.Trust != nil && v.Trust.SignerKeyID != "" {
+		if err := upsertCreationTrust(ctx, tx, v.Kind, v.Namespace, v.Name, v.Version, v.Trust); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// validateInitialTrust enforces that a version can only be born "verified" when
+// the caller supplies the verification record the server produced; everything
+// else starts unsigned/pending.
+func validateInitialTrust(signature, scan string, t *VersionTrust) error {
+	if scan != "pending" {
+		return fmt.Errorf("a new version must start with scan_status pending, got %q", scan)
+	}
+	switch signature {
+	case "unsigned":
+		return nil
+	case "verified":
+		if t == nil || t.SignerKeyID == "" || t.SignatureVerifiedAt == nil {
+			return fmt.Errorf("signature_status verified requires a server verification record")
+		}
+		return nil
+	default:
+		return fmt.Errorf("a new version cannot start with signature_status %q", signature)
+	}
+}
+
+func upsertCreationTrust(ctx context.Context, db execer, kind, namespace, name, version string, t *VersionTrust) error {
+	_, err := db.ExecContext(ctx, `
+		INSERT INTO version_trust (kind, namespace, name, version, signer_key_id, signature_verified_at, source_repository, source_commit, builder)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(kind, namespace, name, version) DO UPDATE SET signer_key_id = excluded.signer_key_id,
+			signature_verified_at = excluded.signature_verified_at, source_repository = excluded.source_repository,
+			source_commit = excluded.source_commit, builder = excluded.builder
+	`, kind, namespace, name, version, t.SignerKeyID, t.SignatureVerifiedAt.UTC(), t.SourceRepository, t.SourceCommit, t.Builder)
+	return err
 }
 
 func (r *Repository) GetArtifactVersion(ctx context.Context, kind, namespace, name, version string) (*ArtifactVersion, error) {
@@ -201,6 +248,9 @@ func (r *Repository) GetArtifactVersion(ctx context.Context, kind, namespace, na
 	}
 	_ = json.Unmarshal([]byte(oci), &v.OCIDescriptor)
 	v.Downloads, _ = r.ArtifactDownloadCount(ctx, v.ArtifactID, v.Version)
+	if v.Trust, err = r.GetVersionTrust(ctx, v.Kind, v.Namespace, v.Name, v.Version); err != nil {
+		return nil, err
+	}
 	return &v, nil
 }
 
@@ -465,23 +515,16 @@ func (r *Repository) ListPromotions(ctx context.Context, kind, namespace, name s
 	return promotions, rows.Err()
 }
 
-func (r *Repository) SetArtifactAttestation(ctx context.Context, id int64, signatureStatus, scanStatus string) error {
-	_, err := r.db.ExecContext(ctx, `
-		UPDATE artifact_versions SET signature_status = COALESCE(NULLIF(?, ''), signature_status),
-			scan_status = COALESCE(NULLIF(?, ''), scan_status) WHERE id = ?
-	`, signatureStatus, scanStatus, id)
-	return err
-}
-
 func (r *Repository) CreateAttestation(ctx context.Context, attestation *Attestation) error {
 	predicate, _ := json.Marshal(attestation.Predicate)
 	attestation.CreatedAt = time.Now()
-	return r.db.QueryRowContext(ctx, `INSERT INTO attestations (artifact_version_id, type, digest, predicate, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
-		attestation.ArtifactVersionID, attestation.Type, attestation.Digest, string(predicate), attestation.CreatedBy, attestation.CreatedAt).Scan(&attestation.ID)
+	return r.db.QueryRowContext(ctx, `INSERT INTO attestations (artifact_version_id, type, digest, predicate, created_by, created_at, verified, signer_key_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+		attestation.ArtifactVersionID, attestation.Type, attestation.Digest, string(predicate), attestation.CreatedBy, attestation.CreatedAt,
+		boolToInt(attestation.Verified), attestation.SignerKeyID).Scan(&attestation.ID)
 }
 
 func (r *Repository) ListAttestations(ctx context.Context, artifactVersionID int64) ([]Attestation, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT id, artifact_version_id, type, digest, predicate, created_by, created_at FROM attestations WHERE artifact_version_id = ? ORDER BY created_at DESC`, artifactVersionID)
+	rows, err := r.db.QueryContext(ctx, `SELECT id, artifact_version_id, type, digest, predicate, created_by, created_at, verified, signer_key_id FROM attestations WHERE artifact_version_id = ? ORDER BY created_at DESC`, artifactVersionID)
 	if err != nil {
 		return nil, err
 	}
@@ -490,9 +533,11 @@ func (r *Repository) ListAttestations(ctx context.Context, artifactVersionID int
 	for rows.Next() {
 		var attestation Attestation
 		var predicate string
-		if err := rows.Scan(&attestation.ID, &attestation.ArtifactVersionID, &attestation.Type, &attestation.Digest, &predicate, &attestation.CreatedBy, &attestation.CreatedAt); err != nil {
+		var verified int
+		if err := rows.Scan(&attestation.ID, &attestation.ArtifactVersionID, &attestation.Type, &attestation.Digest, &predicate, &attestation.CreatedBy, &attestation.CreatedAt, &verified, &attestation.SignerKeyID); err != nil {
 			return nil, err
 		}
+		attestation.Verified = intToBool(verified)
 		_ = json.Unmarshal([]byte(predicate), &attestation.Predicate)
 		attestations = append(attestations, attestation)
 	}

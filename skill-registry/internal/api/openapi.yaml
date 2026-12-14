@@ -89,6 +89,57 @@ components:
       description: Semver version or `latest`
 
   schemas:
+    DSSEEnvelope:
+      type: object
+      required: [payloadType, payload, signatures]
+      additionalProperties: false
+      properties:
+        payloadType:
+          type: string
+          enum: [application/vnd.in-toto+json, application/vnd.skil.security-evidence.v1+json]
+        payload:
+          type: string
+          description: Base64 payload
+        signatures:
+          type: array
+          items:
+            type: object
+            required: [keyid, sig]
+            properties:
+              keyid:
+                type: string
+              sig:
+                type: string
+
+    TrustedKey:
+      type: object
+      properties:
+        key_id:
+          type: string
+          description: sha256 of the raw public key, prefixed `sha256:`
+        namespace:
+          type: string
+        public_key:
+          type: string
+        usage:
+          type: string
+          enum: [provenance, evidence]
+        status:
+          type: string
+          enum: [active, retired, revoked]
+        not_after:
+          type: string
+          format: date-time
+        created_by:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        status_reason:
+          type: string
+        replaced_by:
+          type: string
+
     Error:
       type: object
       properties:
@@ -179,8 +230,18 @@ components:
           type: string
         signature_status:
           type: string
+          enum: [unsigned, verified, rejected]
+          readOnly: true
+          description: Server-derived from verified signed provenance; never client-settable.
         scan_status:
           type: string
+          enum: [pending, passed, failed, rejected]
+          readOnly: true
+          description: Server-derived from verified signed evidence; never client-settable.
+        trust:
+          type: object
+          readOnly: true
+          description: Server-side verification record (signer key id, verification times, evidence digest and expiry).
         validation_status:
           type: string
         source:
@@ -226,7 +287,7 @@ components:
           type: string
         role:
           type: string
-          enum: [owner, maintainer, reader]
+          enum: [owner, maintainer, publisher, promoter, reader]
         created_at:
           type: string
           format: date-time
@@ -626,6 +687,12 @@ paths:
         ```bash
         skforge publish --namespace myorg --name my-skill --version 1.2.0 my-skill.tgz
         ```
+
+        Requires the namespace `publisher` role or higher; publishing never claims an
+        unclaimed namespace. A published digest is never replaced. `signature_status`
+        is derived by the server: it is `unsigned` unless a provenance envelope in
+        `X-SkillForge-Provenance` verifies against a key an administrator registered
+        for the namespace and binds the digest the server computed.
       operationId: publishArtifact
       security:
         - bearerAuth: [write]
@@ -634,6 +701,12 @@ paths:
         - $ref: "#/components/parameters/namespace"
         - $ref: "#/components/parameters/name"
         - $ref: "#/components/parameters/version"
+        - name: X-SkillForge-Provenance
+          in: header
+          required: false
+          description: Base64 DSSE provenance envelope (e.g. from `skil provenance create`). Verified server-side; invalid envelopes abort the publish with 422.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -654,20 +727,33 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "403":
+          description: Caller lacks the publisher role, or the namespace is unclaimed
         "409":
           description: Version already exists
+        "422":
+          description: Provenance envelope did not verify (SIGNATURE_REJECTED); nothing was stored
 
   /artifacts/{kind}/{namespace}/{name}/versions/{version}/download:
     get:
       tags: [Artifacts]
       summary: Download artifact version
-      description: Returns the artifact archive. Sets `Content-Disposition` for direct download.
+      description: |
+        Returns the artifact archive after re-verifying its sha256 against the recorded digest
+        (`500 INTEGRITY_FAILURE` on mismatch). Yanked versions and versions with a rejected
+        signature or a failed/rejected scan answer `410 VERSION_WITHDRAWN`. Administrators may
+        pass `forensic=true` to read them anyway; the access is audited.
       operationId: downloadArtifact
       parameters:
         - $ref: "#/components/parameters/kind"
         - $ref: "#/components/parameters/namespace"
         - $ref: "#/components/parameters/name"
         - $ref: "#/components/parameters/version"
+        - name: forensic
+          in: query
+          required: false
+          schema:
+            type: boolean
       security:
         - bearerAuth: []
         - {}
@@ -687,8 +773,14 @@ paths:
             X-Artifact-Digest-SHA256:
               schema:
                 type: string
+        "403":
+          description: forensic=true requested by a non-administrator
         "404":
           description: Not found
+        "410":
+          description: Version withdrawn (yanked, rejected signature, failed or rejected scan)
+        "500":
+          description: Stored bytes failed integrity verification
 
   /artifacts/{kind}/{namespace}/{name}/versions/{version}/graph:
     get:
@@ -769,10 +861,63 @@ paths:
                     items:
                       type: object
 
+    put:
+      tags: [Artifacts]
+      summary: Submit signed evidence
+      description: |
+        Submit a DSSE envelope. The registry verifies the Ed25519 signature against keys an
+        administrator registered for the namespace (usage `provenance` or `evidence`), binds the
+        subject digest to the stored artifact and derives the status itself:
+        `application/vnd.in-toto+json` drives `signature_status`,
+        `application/vnd.skil.security-evidence.v1+json` drives `scan_status`. Bodies carrying
+        `signature_status` or `scan_status` are rejected. Evidence with a wrong subject, an unknown,
+        retired, revoked or expired signer, a missing or past `expires_at`, or WARN/REVIEW/incomplete
+        content is refused with 422 and changes nothing. Transitions follow the state machine in
+        docs/TRUST_MODEL.md.
+      operationId: submitArtifactEvidence
+      security:
+        - bearerAuth: [write]
+      parameters:
+        - $ref: "#/components/parameters/kind"
+        - $ref: "#/components/parameters/namespace"
+        - $ref: "#/components/parameters/name"
+        - $ref: "#/components/parameters/version"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DSSEEnvelope"
+      responses:
+        "200":
+          description: Verified; resulting server-derived statuses
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  type:
+                    type: string
+                    enum: [provenance, scan]
+                  signer_key_id:
+                    type: string
+                  signature_status:
+                    type: string
+                    enum: [unsigned, verified, rejected]
+                  scan_status:
+                    type: string
+                    enum: [pending, passed, failed, rejected]
+        "400":
+          description: Malformed envelope or illegal state transition
+        "403":
+          description: Caller lacks the publisher role
+        "422":
+          description: Envelope did not verify (SIGNATURE_REJECTED)
+
     post:
       tags: [Artifacts]
-      summary: Create attestation
-      description: Attach a custom attestation (SLSA provenance, SBOM, etc.) to a version.
+      summary: Create unverified attestation record
+      description: Attach an informational attestation (SBOM, notes, etc.). It is stored with `verified:false` and never changes `signature_status` or `scan_status`; use PUT with a signed envelope for that.
       operationId: createArtifactAttestation
       security:
         - bearerAuth: [write]
@@ -831,7 +976,11 @@ paths:
     post:
       tags: [Artifacts]
       summary: Promote artifact version
-      description: Promote a version to a release channel (e.g. `stable`, `beta`).
+      description: |
+        Promote a version to a release channel (e.g. `stable`, `beta`). Requires the `promoter`
+        role (or an administrator); publishing roles do not imply it and the identity that published
+        the version is refused (`403 SELF_PROMOTION_FORBIDDEN`). The version must have
+        `signature_status = verified` and a `passed`, unexpired scan.
       operationId: promoteArtifact
       security:
         - bearerAuth: [write]
@@ -919,7 +1068,7 @@ paths:
     put:
       tags: [Skills]
       summary: Publish skill version
-      description: Upload a skill package archive. See `PUT /artifacts/skill/{namespace}/{name}/versions/{version}` for the unified endpoint.
+      description: Upload a skill package archive. See `PUT /artifacts/skill/{namespace}/{name}/versions/{version}` for the unified endpoint. Status semantics are identical (server-derived, `X-SkillForge-Provenance`).
       operationId: publishSkill
       security:
         - bearerAuth: [write]
@@ -927,6 +1076,12 @@ paths:
         - $ref: "#/components/parameters/namespace"
         - $ref: "#/components/parameters/name"
         - $ref: "#/components/parameters/version"
+        - name: X-SkillForge-Provenance
+          in: header
+          required: false
+          description: Base64 DSSE provenance envelope (e.g. from `skil provenance create`). Verified server-side; invalid envelopes abort the publish with 422.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -1317,6 +1472,131 @@ paths:
 
   # ── Namespaces ────────────────────────────────────────────────────────────
 
+  /namespaces/{namespace}/keys:
+    get:
+      tags: [Namespaces]
+      summary: List trusted signing keys
+      operationId: listTrustedKeys
+      security:
+        - bearerAuth: [read]
+      parameters:
+        - $ref: "#/components/parameters/namespace"
+      responses:
+        "200":
+          description: Public keys and their lifecycle
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  keys:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/TrustedKey"
+    post:
+      tags: [Namespaces]
+      summary: Register a trusted key (administrator only)
+      operationId: registerTrustedKey
+      security:
+        - bearerAuth: [admin]
+      parameters:
+        - $ref: "#/components/parameters/namespace"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [public_key, usage]
+              properties:
+                public_key:
+                  type: string
+                  description: Base64 raw Ed25519 public key
+                usage:
+                  type: string
+                  enum: [provenance, evidence]
+                key_id:
+                  type: string
+                  description: Optional; must equal the derived id
+                description:
+                  type: string
+                not_after:
+                  type: string
+                  format: date-time
+      responses:
+        "201":
+          description: Registered
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrustedKey"
+        "400":
+          description: Invalid key, usage or key_id mismatch
+        "403":
+          description: Administrator role required
+        "409":
+          description: Key id already registered for this namespace (never revived)
+
+  /namespaces/{namespace}/keys/rotate:
+    post:
+      tags: [Namespaces]
+      summary: Rotate a trusted key (administrator only)
+      description: Registers the replacement and retires the old key atomically. Existing verifications stay valid.
+      operationId: rotateTrustedKey
+      security:
+        - bearerAuth: [admin]
+      parameters:
+        - $ref: "#/components/parameters/namespace"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [key_id, new_public_key]
+              properties:
+                key_id:
+                  type: string
+                new_public_key:
+                  type: string
+      responses:
+        "201":
+          description: Rotated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrustedKey"
+        "403":
+          description: Administrator role required
+
+  /namespaces/{namespace}/keys/revoke:
+    post:
+      tags: [Namespaces]
+      summary: Revoke a trusted key (administrator only)
+      description: Terminal. Versions whose signature or scan evidence this key vouched for become `rejected`.
+      operationId: revokeTrustedKey
+      security:
+        - bearerAuth: [admin]
+      parameters:
+        - $ref: "#/components/parameters/namespace"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [key_id, reason]
+              properties:
+                key_id:
+                  type: string
+                reason:
+                  type: string
+      responses:
+        "200":
+          description: Revoked, with impact counts
+        "403":
+          description: Administrator role required
+
   /namespaces/{namespace}/members:
     get:
       tags: [Namespaces]
@@ -1360,7 +1640,7 @@ paths:
                   type: string
                 role:
                   type: string
-                  enum: [owner, maintainer, reader]
+                  enum: [owner, maintainer, publisher, promoter, reader]
       responses:
         "200":
           description: Member updated

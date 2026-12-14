@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/skillforge/skill-registry/internal/auth"
 	"github.com/skillforge/skill-registry/internal/metadata"
+	"github.com/skillforge/skill-registry/internal/registry"
 )
 
 func (h *Handler) ListArtifacts(w http.ResponseWriter, r *http.Request) {
@@ -112,7 +114,11 @@ func (h *Handler) GetArtifactVersion(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) PublishArtifact(w http.ResponseWriter, r *http.Request) {
-	if !h.requireNamespaceRole(w, r, chi.URLParam(r, "namespace"), "maintainer") {
+	if !h.requireNamespaceRole(w, r, chi.URLParam(r, "namespace"), "publisher") {
+		return
+	}
+	provenance, ok := h.provenanceFromHeader(w, r)
+	if !ok {
 		return
 	}
 	packageType := packageTypeFromContentType(r.Header.Get("Content-Type"))
@@ -125,16 +131,16 @@ func (h *Handler) PublishArtifact(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, http.StatusBadRequest, "READ_ERROR", err.Error())
 		return
 	}
-	result, err := h.registry.PublishArtifact(
+	result, err := h.registry.PublishArtifactWithProvenance(
 		r.Context(), chi.URLParam(r, "kind"), chi.URLParam(r, "namespace"), chi.URLParam(r, "name"),
-		chi.URLParam(r, "version"), data, packageType, auth.ActorFromContext(r.Context()),
+		chi.URLParam(r, "version"), data, packageType, auth.ActorFromContext(r.Context()), provenance,
 	)
 	if err != nil {
-		status := http.StatusBadRequest
 		if strings.Contains(err.Error(), "already exists") {
-			status = http.StatusConflict
+			WriteError(w, http.StatusConflict, "PUBLISH_FAILED", err.Error())
+			return
 		}
-		WriteError(w, status, "PUBLISH_FAILED", err.Error())
+		writeTrustError(w, err, "PUBLISH_FAILED")
 		return
 	}
 	WriteJSON(w, http.StatusCreated, result)
@@ -144,8 +150,24 @@ func (h *Handler) DownloadArtifact(w http.ResponseWriter, r *http.Request) {
 	if !h.requireArtifactRead(w, r) {
 		return
 	}
-	data, version, err := h.registry.DownloadArtifact(r.Context(), chi.URLParam(r, "kind"), chi.URLParam(r, "namespace"), chi.URLParam(r, "name"), chi.URLParam(r, "version"))
+	forensic, ok := h.forensicAllowed(w, r)
+	if !ok {
+		return
+	}
+	kind, namespace, name, ref := chi.URLParam(r, "kind"), chi.URLParam(r, "namespace"), chi.URLParam(r, "name"), chi.URLParam(r, "version")
+	var data []byte
+	var version *metadata.ArtifactVersion
+	var err error
+	if forensic {
+		data, version, err = h.registry.DownloadArtifactForensic(r.Context(), kind, namespace, name, ref, auth.ActorFromContext(r.Context()))
+	} else {
+		data, version, err = h.registry.DownloadArtifact(r.Context(), kind, namespace, name, ref)
+	}
 	if err != nil {
+		if errors.Is(err, registry.ErrWithdrawn) || errors.Is(err, registry.ErrIntegrity) {
+			writeTrustError(w, err, "DOWNLOAD_FAILED")
+			return
+		}
 		WriteError(w, http.StatusNotFound, "NOT_FOUND", err.Error())
 		return
 	}
@@ -202,7 +224,7 @@ func (h *Handler) ArtifactLockfile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) PromoteArtifact(w http.ResponseWriter, r *http.Request) {
-	if !h.requireNamespaceRole(w, r, chi.URLParam(r, "namespace"), "maintainer") {
+	if !h.requirePromoter(w, r, chi.URLParam(r, "namespace")) {
 		return
 	}
 	var req struct {
@@ -214,7 +236,7 @@ func (h *Handler) PromoteArtifact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.registry.PromoteArtifact(r.Context(), chi.URLParam(r, "kind"), chi.URLParam(r, "namespace"), chi.URLParam(r, "name"), req.Version, req.Channel, auth.ActorFromContext(r.Context())); err != nil {
-		WriteError(w, http.StatusBadRequest, "PROMOTION_FAILED", err.Error())
+		writeTrustError(w, err, "PROMOTION_FAILED")
 		return
 	}
 	WriteJSON(w, http.StatusOK, map[string]string{"version": req.Version, "channel": req.Channel})
@@ -229,23 +251,11 @@ func (h *Handler) ListPromotions(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, http.StatusOK, map[string]interface{}{"promotions": promotions})
 }
 
+// AttestArtifact accepts a signed DSSE envelope (in-toto provenance or skil
+// security evidence v1). Statuses are derived by the server from the verified
+// envelope; clients cannot set signature_status or scan_status.
 func (h *Handler) AttestArtifact(w http.ResponseWriter, r *http.Request) {
-	if !h.requireNamespaceRole(w, r, chi.URLParam(r, "namespace"), "maintainer") {
-		return
-	}
-	var req struct {
-		SignatureStatus string `json:"signature_status"`
-		ScanStatus      string `json:"scan_status"`
-	}
-	if err := ParseJSON(r, &req); err != nil {
-		WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
-		return
-	}
-	if err := h.registry.SetArtifactAttestation(r.Context(), chi.URLParam(r, "kind"), chi.URLParam(r, "namespace"), chi.URLParam(r, "name"), chi.URLParam(r, "version"), req.SignatureStatus, req.ScanStatus); err != nil {
-		WriteError(w, http.StatusBadRequest, "ATTESTATION_FAILED", err.Error())
-		return
-	}
-	WriteJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+	h.submitEnvelope(w, r)
 }
 
 func (h *Handler) CreateArtifactAttestation(w http.ResponseWriter, r *http.Request) {
@@ -313,6 +323,9 @@ func (h *Handler) UpsertNamespaceMember(w http.ResponseWriter, r *http.Request) 
 	}
 	if err := ParseJSON(r, &req); err != nil {
 		WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+		return
+	}
+	if req.Role == "promoter" && !h.requireAdmin(w, r) {
 		return
 	}
 	member, err := h.registry.UpsertNamespaceMember(r.Context(), chi.URLParam(r, "namespace"), req.Username, req.Role)
@@ -476,9 +489,15 @@ func (h *Handler) CreateWebhook(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) requireNamespaceRole(w http.ResponseWriter, r *http.Request, namespace, role string) bool {
+	if role == "promoter" {
+		return h.requirePromoter(w, r, namespace)
+	}
 	user := auth.UserFromContext(r.Context())
 	if user != nil && user.Role == "admin" {
 		return true
+	}
+	if !h.config.Auth.Enabled {
+		return true // development mode without authentication: no identities exist to authorise
 	}
 	allowed, err := h.registry.AuthorizeNamespace(r.Context(), namespace, auth.ActorFromContext(r.Context()), role)
 	if err != nil {
@@ -495,6 +514,12 @@ func (h *Handler) requireNamespaceRole(w http.ResponseWriter, r *http.Request, n
 func (h *Handler) hasNamespaceRole(r *http.Request, namespace, role string) bool {
 	user := auth.UserFromContext(r.Context())
 	if user != nil && user.Role == "admin" {
+		return true
+	}
+	if role == "promoter" {
+		return false
+	}
+	if !h.config.Auth.Enabled {
 		return true
 	}
 	allowed, err := h.registry.AuthorizeNamespace(r.Context(), namespace, auth.ActorFromContext(r.Context()), role)

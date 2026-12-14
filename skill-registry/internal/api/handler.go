@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -222,6 +223,15 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 			r.Put("/admin/namespaces/{namespace}/verify", h.AdminVerifyNamespace)
 		})
 
+		// Trusted signing keys: public keys are readable by namespace readers, managed by administrators only.
+		r.With(h.auth.Middleware("read")).Get("/namespaces/{namespace}/keys", h.ListTrustedKeys)
+		r.Group(func(r chi.Router) {
+			r.Use(h.auth.Middleware("admin"))
+			r.Post("/namespaces/{namespace}/keys", h.RegisterTrustedKey)
+			r.Post("/namespaces/{namespace}/keys/rotate", h.RotateTrustedKey)
+			r.Post("/namespaces/{namespace}/keys/revoke", h.RevokeTrustedKey)
+		})
+
 		// Metrics — public so infra scrapers work without a token
 		r.Get("/metrics", h.GetMetrics)
 
@@ -356,8 +366,12 @@ func (h *Handler) Publish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Enforce namespace membership — open when no members are configured.
-	if !h.requireNamespaceRole(w, r, namespace, "maintainer") {
+	// Enforce namespace membership; unclaimed namespaces are not writable.
+	if !h.requireNamespaceRole(w, r, namespace, "publisher") {
+		return
+	}
+	provenance, ok := h.provenanceFromHeader(w, r)
+	if !ok {
 		return
 	}
 
@@ -371,13 +385,15 @@ func (h *Handler) Publish(w http.ResponseWriter, r *http.Request) {
 	// Publish
 	actor := auth.ActorFromContext(ctx)
 	skillVersion, err := h.registry.Publish(ctx, namespace, name, version, data, packageType, registry.PublishOptions{
-		Force:           force,
-		CreatedBy:       actor,
-		Source:          "local",
-		SignatureDigest: r.Header.Get("X-SkillForge-Signature"),
+		Force:              force,
+		CreatedBy:          actor,
+		Source:             "local",
+		ProvenanceEnvelope: provenance,
 	})
 	if err != nil {
-		if strings.Contains(err.Error(), "already exists") {
+		if errors.Is(err, registry.ErrSignatureRejected) || errors.Is(err, registry.ErrIntegrity) {
+			writeTrustError(w, err, "PUBLISH_FAILED")
+		} else if strings.Contains(err.Error(), "already exists") {
 			WriteError(w, http.StatusConflict, "VERSION_EXISTS", err.Error())
 		} else if strings.Contains(err.Error(), "validation failed") {
 			WriteError(w, http.StatusBadRequest, "VALIDATION_FAILED", err.Error())
@@ -493,7 +509,11 @@ func (h *Handler) UnyankVersion(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) governVersion(w http.ResponseWriter, r *http.Request, action string) {
 	namespace := chi.URLParam(r, "namespace")
-	if !h.requireNamespaceRole(w, r, namespace, "maintainer") {
+	role := "maintainer"
+	if action == "unyank" {
+		role = "promoter" // re-exposing a withdrawn version is a promotion decision
+	}
+	if !h.requireNamespaceRole(w, r, namespace, role) {
 		return
 	}
 	var body struct {
@@ -590,9 +610,22 @@ func (h *Handler) Download(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "name")
 	version := chi.URLParam(r, "version")
 
-	data, skillVersion, err := h.registry.Download(ctx, namespace, name, version)
+	forensic, ok := h.forensicAllowed(w, r)
+	if !ok {
+		return
+	}
+	var data []byte
+	var skillVersion *metadata.SkillVersion
+	var err error
+	if forensic {
+		data, skillVersion, err = h.registry.DownloadForensic(ctx, namespace, name, version, auth.ActorFromContext(ctx))
+	} else {
+		data, skillVersion, err = h.registry.Download(ctx, namespace, name, version)
+	}
 	if err != nil {
-		if strings.Contains(err.Error(), "not found") {
+		if errors.Is(err, registry.ErrWithdrawn) || errors.Is(err, registry.ErrIntegrity) {
+			writeTrustError(w, err, "DOWNLOAD_FAILED")
+		} else if strings.Contains(err.Error(), "not found") {
 			WriteError(w, http.StatusNotFound, "NOT_FOUND", "Package not found")
 		} else {
 			h.logger.Error("download failed", "error", err)
@@ -632,6 +665,9 @@ func (h *Handler) ListDistTags(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) SetDistTag(w http.ResponseWriter, r *http.Request) {
+	if !h.requirePromoter(w, r, chi.URLParam(r, "namespace")) {
+		return
+	}
 	var req struct {
 		Version string `json:"version"`
 	}
@@ -652,7 +688,7 @@ func (h *Handler) SetDistTag(w http.ResponseWriter, r *http.Request) {
 			WriteError(w, http.StatusNotFound, "NOT_FOUND", err.Error())
 			return
 		}
-		WriteError(w, http.StatusBadRequest, "INVALID_DIST_TAG", err.Error())
+		writeTrustError(w, err, "INVALID_DIST_TAG")
 		return
 	}
 	WriteJSON(w, http.StatusOK, map[string]string{"tag": chi.URLParam(r, "tag"), "version": req.Version})

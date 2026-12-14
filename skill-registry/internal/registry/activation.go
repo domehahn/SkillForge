@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/skillforge/skill-registry/internal/metadata"
+	"github.com/skillforge/skill-registry/internal/trust"
 	"github.com/skillforge/skill-registry/internal/validation"
 )
 
@@ -58,6 +59,9 @@ func (r *Registry) ChangeActivation(ctx context.Context, namespace, kind, name, 
 		if err != nil {
 			return nil, err
 		}
+		if reason := withdrawnReason(artifactVersion.SignatureStatus, artifactVersion.ScanStatus, r.skillYanked(ctx, artifactVersion)); reason != "" {
+			return nil, fmt.Errorf("%w: %s", ErrWithdrawn, reason)
+		}
 		if current.Version != "" && current.Version != artifactVersion.Version {
 			current.PreviousVersion = current.Version
 		}
@@ -70,7 +74,7 @@ func (r *Registry) ChangeActivation(ctx context.Context, namespace, kind, name, 
 		if current.Version == "" {
 			return nil, fmt.Errorf("artifact must be installed before approval")
 		}
-		if err := r.activationAdmission(ctx, kind, namespace, name, current.Version, requireVerifiedSignature); err != nil {
+		if err := r.activationAdmission(ctx, kind, namespace, name, current.Version, actor, requireVerifiedSignature); err != nil {
 			return nil, err
 		}
 		now := time.Now().UTC()
@@ -82,7 +86,7 @@ func (r *Registry) ChangeActivation(ctx context.Context, namespace, kind, name, 
 		if current.ApprovedAt == nil || current.ApprovedBy == "" {
 			return nil, fmt.Errorf("artifact must be explicitly approved before activation")
 		}
-		if err := r.activationAdmission(ctx, kind, namespace, name, current.Version, requireVerifiedSignature); err != nil {
+		if err := r.activationAdmission(ctx, kind, namespace, name, current.Version, actor, requireVerifiedSignature); err != nil {
 			return nil, err
 		}
 		current.DesiredState = metadata.ActivationStateActive
@@ -138,19 +142,35 @@ func (r *Registry) ReportActivation(ctx context.Context, namespace, kind, name, 
 	return a, nil
 }
 
-func (r *Registry) activationAdmission(ctx context.Context, kind, namespace, name, version string, requireVerifiedSignature bool) error {
+func (r *Registry) skillYanked(ctx context.Context, v *metadata.ArtifactVersion) bool {
+	if v.Kind != metadata.ArtifactKindSkill {
+		return false
+	}
+	sv, err := r.repo.GetVersion(ctx, v.Namespace, v.Name, v.Version)
+	return err != nil || sv == nil || sv.Yanked // fail closed when the legacy row cannot be read
+}
+
+// activationAdmission gates approve/activate. Separation of duties: the identity
+// that published the version can never approve or activate it.
+func (r *Registry) activationAdmission(ctx context.Context, kind, namespace, name, version, actor string, requireVerifiedSignature bool) error {
 	v, err := r.ResolveArtifactVersion(ctx, kind, namespace, name, version)
 	if err != nil {
 		return err
 	}
+	if actor == v.CreatedBy {
+		return fmt.Errorf("%w: %s published this version", ErrSelfPromotion, actor)
+	}
 	if v.ValidationStatus != "valid" {
 		return fmt.Errorf("artifact validation status %q does not permit activation", v.ValidationStatus)
 	}
+	if reason := withdrawnReason(v.SignatureStatus, v.ScanStatus, r.skillYanked(ctx, v)); reason != "" {
+		return fmt.Errorf("%w: %s", ErrWithdrawn, reason)
+	}
 	if executableArtifactKind(kind) {
-		if v.ScanStatus != "passed" && v.ScanStatus != "clean" && v.ScanStatus != "verified" {
-			return fmt.Errorf("executable artifact requires a passed scan before approval")
+		if err := r.requireCurrentScanPass(v); err != nil {
+			return fmt.Errorf("executable artifact requires a passed scan before approval: %w", err)
 		}
-		if requireVerifiedSignature && v.SignatureStatus != "verified" {
+		if requireVerifiedSignature && v.SignatureStatus != trust.SigVerified {
 			return fmt.Errorf("verified artifact signature is required for activation")
 		}
 	}

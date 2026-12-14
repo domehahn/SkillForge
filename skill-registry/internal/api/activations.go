@@ -43,9 +43,6 @@ func (h *Handler) ChangeActivation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	namespace := chi.URLParam(r, "namespace")
-	if !h.requireNamespaceRole(w, r, namespace, "maintainer") {
-		return
-	}
 	var req struct {
 		Action  string `json:"action"`
 		Version string `json:"version"`
@@ -55,9 +52,18 @@ func (h *Handler) ChangeActivation(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
+	// Approval and activation are promotion decisions: only the promoter role
+	// (never a publishing role) may take them.
+	role := "maintainer"
+	if req.Action == "approve" || req.Action == "activate" {
+		role = "promoter"
+	}
+	if !h.requireNamespaceRole(w, r, namespace, role) {
+		return
+	}
 	a, err := h.registry.ChangeActivation(r.Context(), namespace, chi.URLParam(r, "kind"), chi.URLParam(r, "name"), req.Version, req.Action, req.Reason, auth.ActorFromContext(r.Context()), h.config.Activation.RequireVerifiedSignatures)
 	if err != nil {
-		WriteError(w, http.StatusBadRequest, "ACTIVATION_REJECTED", err.Error())
+		writeTrustError(w, err, "ACTIVATION_REJECTED")
 		return
 	}
 	h.logAudit(r, auth.ActorFromContext(r.Context()), "activation."+req.Action, a.Kind+"/"+namespace+"/"+a.Name+"@"+a.Version)
