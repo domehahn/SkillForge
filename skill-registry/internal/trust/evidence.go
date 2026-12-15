@@ -22,6 +22,9 @@ type evidenceSubject struct {
 	ArtifactType string `json:"artifact_type"`
 	Name         string `json:"name,omitempty"`
 	Version      string `json:"version,omitempty"`
+	// TreeDigest is skil's signed archive-to-tree mapping (skil #131); it is part of the canonical evidence_digest, so it must be
+	// mirrored here or every evidence emitted by the current `skil evidence emit` fails the digest check.
+	TreeDigest string `json:"tree_digest,omitempty"`
 }
 
 type evidenceScan struct {

@@ -109,7 +109,7 @@ evidence via the attestation endpoint) is stored as an **evidence reference** (`
 
 - authenticated token (`read` scope) and the `consumer` capability in that namespace (tenant). Anonymous: 401. Authenticated without role in the namespace, or a consumer of another namespace: 403. The unauthenticated development mode never serves evidence.
 - returns exactly the stored envelope bytes (`application/vnd.dsse.envelope.v1+json`) with `X-Evidence-Digest`. The consumer verifies `sha256(body) == digest` and then the DSSE signature against its own trusted evidence keys: SkillForge is transport and policy, not the root of trust.
-- `410` for yanked versions, rejected signatures (signer revoked), failed/rejected scans, `revoked` or `superseded` references, and a reference that is not the one the version points at; `404` for unknown versions/digests and digests of another version; `409`-style refusals never leak other tenants' data.
+- `410` for yanked versions, rejected signatures (signer revoked), failed/rejected scans, `revoked` or `superseded` references, and a reference that is not the one the version points at; `404` for unknown versions/digests and digests of another version.
 - `?forensic=true` (administrator only) skips the state checks (not the integrity check) and is audited (`evidence.forensic_read`).
 - `GET .../versions/{version}/evidence` lists the current references (`current.scan`, `current.provenance`).
 
@@ -158,7 +158,7 @@ The UI is read-only with respect to trust: it shows `signature_status`, `scan_st
 ## Known limits
 
 - Trust anchors are per namespace and administrator-registered; there is no global/offline root, no delegation chain and no transparency log.
-- skil emits evidence v1 through `skil evidence emit` (skil #131); SkillForge reads the same envelope but not `checks`; it trusts the signer key, not the runner.
+- skil emits evidence v1 (including subject.tree_digest, mirrored in the canonical digest) through `skil evidence emit` (skil #131); SkillForge reads the same envelope but not `checks`; it trusts the signer key, not the runner.
 - The unauthenticated mode exists for loopback development only (see above).
 - Time is the server clock (see "Trusted time and ordering"); there is no trusted timestamping of signatures.
 - The evidence triggers are SQLite-only; on PostgreSQL immutability rests on the code paths (no UPDATE/DELETE of envelopes exists), the digest re-check on read and database permissions (grant the application role INSERT/SELECT and UPDATE on `status` columns only).
