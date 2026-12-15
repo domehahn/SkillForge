@@ -545,6 +545,28 @@ func (h *Handler) GetSkill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A version whose signer was revoked, whose evidence was rejected or whose scan failed is FLAGGED as withdrawn (yanked with the reason) and is never
+	// the "latest" version: a listing must not advertise something the registry will refuse to serve.
+	apiVersions := toRegistryAPIVersions(versions)
+	latest := skill.LatestVersion
+	for i, v := range versions {
+		if reason := h.registry.WithdrawnReason(ctx, namespace, name, v); reason != "" {
+			if !apiVersions[i].Yanked {
+				apiVersions[i].Yanked = true
+				apiVersions[i].YankReason = reason
+			}
+			if v.Version == latest {
+				latest = ""
+			}
+		}
+	}
+	if latest == "" && skill.LatestVersion != "" {
+		for i, v := range versions {
+			if !apiVersions[i].Yanked && (latest == "" || apiCompareVersion(v.Version, latest) > 0) {
+				latest = v.Version
+			}
+		}
+	}
 	type skillDetailsResponse struct {
 		registryapi.SkillInfoResponse
 		DistTags map[string]string `json:"dist_tags,omitempty"`
@@ -553,11 +575,11 @@ func (h *Handler) GetSkill(w http.ResponseWriter, r *http.Request) {
 		SkillInfoResponse: registryapi.SkillInfoResponse{
 			Namespace:     skill.Namespace,
 			Name:          skill.Name,
-			LatestVersion: skill.LatestVersion,
+			LatestVersion: latest,
 			Description:   skill.Description,
 			Tags:          skill.Tags,
 			Owners:        skill.Owners,
-			Versions:      toRegistryAPIVersions(versions),
+			Versions:      apiVersions,
 		},
 		DistTags: distTags,
 	})

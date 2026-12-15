@@ -290,6 +290,45 @@ func TestEvidence_RevocationPropagates(t *testing.T) {
 	}
 }
 
+// A version whose signer was revoked is flagged in the listing (yanked with the reason) and is never advertised as the latest version.
+func TestListing_FlagsRevokedVersionsAndNeverAdvertisesThemAsLatest(t *testing.T) {
+	f := newEvidenceFixture(t)
+	a := f.a
+	f.attest(t, "lst-skill", f.publish(t, "lst-skill", "1.0.0", true), time.Hour)
+	listing := func() (latest string, yanked map[string]string) {
+		var out struct {
+			LatestVersion string `json:"latest_version"`
+			Versions      []struct {
+				Version    string `json:"version"`
+				Yanked     bool   `json:"yanked"`
+				YankReason string `json:"yank_reason"`
+			} `json:"versions"`
+		}
+		body := a.expect(http.StatusOK, "cons", "GET", "/api/v1/skills/acme/lst-skill", nil, nil)
+		if err := json.Unmarshal(body, &out); err != nil {
+			t.Fatal(err)
+		}
+		yanked = map[string]string{}
+		for _, v := range out.Versions {
+			if v.Yanked {
+				yanked[v.Version] = v.YankReason
+			}
+		}
+		return out.LatestVersion, yanked
+	}
+	if latest, y := listing(); latest != "1.0.0" || len(y) != 0 {
+		t.Fatalf("before the revocation: latest=%q flagged=%v", latest, y)
+	}
+	a.expect(http.StatusOK, "admin", "POST", "/api/v1/namespaces/acme/keys/revoke", toJSON(map[string]string{"key_id": f.ev.KeyID, "reason": "compromised"}), nil)
+	latest, y := listing()
+	if latest != "" {
+		t.Fatalf("a revoked version is advertised as latest: %q", latest)
+	}
+	if !strings.Contains(y["1.0.0"], "revoked") {
+		t.Fatalf("the revoked version is not flagged in the listing: %v", y)
+	}
+}
+
 func TestEvidence_ProvenanceKeyRevocationAndYank(t *testing.T) {
 	f := newEvidenceFixture(t)
 	a := f.a

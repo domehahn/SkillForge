@@ -331,6 +331,20 @@ func (r *Registry) GetSkill(ctx context.Context, namespace, name string) (*metad
 	return skill, versions, nil
 }
 
+// WithdrawnReason says why a version must not be served to consumers any more (yanked, signer revoked, failed scan), or "" when it is servable. The
+// scan status is read from the artifact record; when it cannot be read the version is treated as not servable (fail closed).
+func (r *Registry) WithdrawnReason(ctx context.Context, namespace, name string, v metadata.SkillVersion) string {
+	scan := trust.ScanPending
+	av, err := r.repo.GetArtifactVersion(ctx, metadata.ArtifactKindSkill, namespace, name, v.Version)
+	if err != nil {
+		return "trust state of this version cannot be read"
+	}
+	if av != nil {
+		scan = av.ScanStatus
+	}
+	return withdrawnReason(v.SignatureStatus, scan, v.Yanked)
+}
+
 // GetVersion retrieves a specific version
 func (r *Registry) GetVersion(ctx context.Context, namespace, name, version string) (*metadata.SkillVersion, error) {
 	skillVersion, err := r.repo.GetVersion(ctx, namespace, name, version)
