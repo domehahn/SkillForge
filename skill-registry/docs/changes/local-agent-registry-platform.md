@@ -34,7 +34,7 @@ separate, least-privileged control-plane concern.
   reads.
 - Container references used for activation are digest-pinned.
 - Secret-like environment variables may only reference a named secret.
-- Activation mutations require namespace maintainer or owner authorization.
+- Activation `install`, `disable` and `rollback` require namespace maintainer or owner authorization; `approve` and `activate` require the separate `promoter` role and are refused for the identity that published the version.
 - Approval and activation are distinct transitions.
 - Webhook signatures use per-deployment configured key material; there is no
   built-in shared signing secret.

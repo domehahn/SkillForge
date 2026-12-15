@@ -70,10 +70,14 @@ SkillForge / `skforge` owns registry-server concerns:
 - deprecate, yank, unyank, delete governance
 - token management and audit logging
 - namespace ACLs and webhooks
-- attestation storage (`/artifacts/{kind}/.../attestations`) — a generic,
-  opaque-predicate record store that `skpm attest`/`attestations` use to
-  attach `skil`-produced evidence to a published skill version; SkillForge
-  does not interpret the predicate or run any analysis itself
+- server-side verification of signed evidence (`PUT /artifacts/{kind}/.../attestations`):
+  DSSE envelopes (`skil` provenance, `skil` security evidence v1) are verified against
+  Ed25519 keys an administrator registered for the namespace, and `signature_status` /
+  `scan_status` are derived from the verified envelope. Clients cannot set a status.
+  SkillForge still runs no analysis itself. See
+  [skill-registry/docs/TRUST_MODEL.md](skill-registry/docs/TRUST_MODEL.md)
+- a generic, unverified predicate record store (`POST .../attestations`) whose
+  entries are flagged `verified:false` and never change a status
 
 `skpm` owns consumer lifecycle:
 
@@ -234,7 +238,7 @@ The product boundary is fixed: SkillForge stores and serves versioned artifacts;
 
 1. **Upstream registries and local caching.** Skill API requests can fetch configured registries on cache miss, verify metadata and package digests, and retain immutable copies. Generic artifact proxying, failure caching, and deployment egress allowlists remain open.
 2. **A consistent package experience across artifact types.** Document and stabilize publish, search, resolve, download, and version behavior for the supported AI artifact types; provide client support where an artifact format needs it. Generic artifact storage does not by itself mean every client can consume every type.
-3. **Verifiable package provenance.** Ed25519 artifact and scan attestations are verified against use-scoped deployment trust keys before status changes or activation. Remote upstream signatures are not imported as verified; broader provenance formats and key lifecycle automation remain open.
+3. **Verifiable package provenance.** Ed25519 DSSE provenance and skil security evidence are verified server-side against administrator-registered, per-namespace keys (with rotation and revocation) before `signature_status`, `scan_status`, promotion or activation change. Remote upstream signatures are not imported as verified; global trust roots, transparency logging and trusted timestamps remain open.
 4. **Operational proof.** Exercise backup and restore against a real deployment, and define deployment-specific monitoring, alerting, rollback, and recovery targets before relying on the registry for critical distribution.
 
 Starting or supervising agent containers, executing MCP servers, and rendering files into every agent platform remain outside the registry server's scope. Those responsibilities belong to dedicated clients and runtime controllers.

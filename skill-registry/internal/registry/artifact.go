@@ -16,6 +16,7 @@ import (
 
 	"github.com/domehahn/sklib/spec"
 	"github.com/skillforge/skill-registry/internal/metadata"
+	"github.com/skillforge/skill-registry/internal/trust"
 	"github.com/skillforge/skill-registry/internal/validation"
 )
 
@@ -25,7 +26,15 @@ type ArtifactPublishResult struct {
 	Warnings []string                  `json:"warnings"`
 }
 
+// PublishArtifact publishes an unsigned artifact version.
 func (r *Registry) PublishArtifact(ctx context.Context, kind, namespace, name, version string, data []byte, packageType, actor string) (*ArtifactPublishResult, error) {
+	return r.PublishArtifactWithProvenance(ctx, kind, namespace, name, version, data, packageType, actor, nil)
+}
+
+// PublishArtifactWithProvenance publishes an artifact version. A non-nil envelope
+// must verify against the namespace's registered keys and bind the digest the
+// server computes from data, otherwise the publish is refused and nothing is stored.
+func (r *Registry) PublishArtifactWithProvenance(ctx context.Context, kind, namespace, name, version string, data []byte, packageType, actor string, env *trust.Envelope) (*ArtifactPublishResult, error) {
 	kind = strings.ToLower(kind)
 	if err := validation.ValidateArtifactKind(kind); err != nil {
 		return nil, err
@@ -64,9 +73,16 @@ func (r *Registry) PublishArtifact(ctx context.Context, kind, namespace, name, v
 	if err != nil {
 		return nil, fmt.Errorf("dependency resolution failed: %w", err)
 	}
+	provRes, err := r.verifyPublishProvenance(ctx, namespace, name, version, data, env, actor)
+	if err != nil {
+		return nil, err
+	}
 	digest, err := r.storage.StoreArtifact(kind, namespace, name, version, data)
 	if err != nil {
 		return nil, err
+	}
+	if digest != digestHex(data) {
+		return nil, fmt.Errorf("%w: storage digest does not match uploaded bytes", ErrIntegrity)
 	}
 	artifact := &metadata.Artifact{
 		Kind: kind, Namespace: namespace, Name: name, Description: manifest.Metadata.Description,
@@ -76,11 +92,7 @@ func (r *Registry) PublishArtifact(ctx context.Context, kind, namespace, name, v
 	if err := r.repo.CreateArtifact(ctx, artifact); err != nil {
 		return nil, err
 	}
-	if actor != "" && actor != "anonymous" {
-		if members, memberErr := r.repo.ListNamespaceMembers(ctx, namespace); memberErr == nil && len(members) == 0 {
-			_ = r.repo.UpsertNamespaceMember(ctx, &metadata.NamespaceMember{Namespace: namespace, Username: actor, Role: "owner"})
-		}
-	}
+	// Namespace ownership is never claimed implicitly by publishing: an administrator adds members.
 	descriptor := &metadata.OCIDescriptor{
 		MediaType: "application/vnd.skillforge.artifact.manifest.v1+json",
 		Digest:    "sha256:" + digest, Size: int64(len(data)),
@@ -95,15 +107,18 @@ func (r *Registry) PublishArtifact(ctx context.Context, kind, namespace, name, v
 		ArtifactID: artifact.ID, Kind: kind, Namespace: namespace, Name: name, Version: version,
 		DigestSHA256: digest, PackageType: packageType, SizeBytes: int64(len(data)),
 		Entrypoint: manifest.Spec.Entrypoint, Manifest: manifest, Lockfile: lockfile,
-		OCIDescriptor: descriptor, SignatureStatus: "unsigned", ScanStatus: "pending",
+		OCIDescriptor: descriptor, SignatureStatus: trust.SigUnsigned, ScanStatus: trust.ScanPending,
 		ValidationStatus: "valid", Source: "local", CreatedBy: actor,
+	}
+	if provRes != nil {
+		artifactVersion.SignatureStatus = trust.SigVerified
+		artifactVersion.Trust = versionTrustFrom(provRes, r.now(), env)
 	}
 	if err := r.repo.CreateArtifactVersion(ctx, artifactVersion); err != nil {
 		return nil, err
 	}
-	if err := r.repo.SetArtifactDistTag(ctx, artifact.ID, "latest", version, actor); err != nil {
-		return nil, err
-	}
+	// No dist-tag moves at publish: "latest" is only a hint (artifacts.latest_version), floating
+	// tags are written solely by promotion, which demands a verified signature and accepted evidence.
 	_ = r.repo.LogAudit(ctx, &metadata.AuditLog{Action: "artifact.publish", Namespace: namespace, Name: name, Version: version, Actor: actor, Success: true, Message: kind})
 	r.deliverWebhookEvent(ctx, namespace, "artifact.published", map[string]interface{}{"artifact": artifact, "version": artifactVersion})
 	if members, err := r.repo.ListNamespaceMembers(ctx, namespace); err == nil {
@@ -188,13 +203,52 @@ func (r *Registry) ResolveArtifactVersion(ctx context.Context, kind, namespace, 
 }
 
 func (r *Registry) DownloadArtifact(ctx context.Context, kind, namespace, name, ref string) ([]byte, *metadata.ArtifactVersion, error) {
+	return r.downloadArtifact(ctx, kind, namespace, name, ref, false)
+}
+
+// DownloadArtifactForensic serves a version even if it is yanked or rejected.
+// Callers must have verified an administrator and must audit the access.
+func (r *Registry) DownloadArtifactForensic(ctx context.Context, kind, namespace, name, ref, actor string) ([]byte, *metadata.ArtifactVersion, error) {
+	data, v, err := r.downloadArtifact(ctx, kind, namespace, name, ref, true)
+	if err == nil {
+		_ = r.repo.LogAudit(ctx, &metadata.AuditLog{Action: "download.forensic", Namespace: namespace, Name: name, Version: v.Version, Actor: actor, Success: true, Message: kind})
+	}
+	return data, v, err
+}
+
+func (r *Registry) downloadArtifact(ctx context.Context, kind, namespace, name, ref string, forensic bool) ([]byte, *metadata.ArtifactVersion, error) {
 	version, err := r.ResolveArtifactVersion(ctx, kind, namespace, name, ref)
 	if err != nil {
 		return nil, nil, err
 	}
+	if version == nil {
+		return nil, nil, fmt.Errorf("artifact version or tag not found")
+	}
+	// A floating reference (tag, range, "latest") is a hint: it may only hand out a version that is verified
+	// and carries an accepted evidence reference. An explicit version keeps the existing withdrawal rules.
+	if !forensic && ref != version.Version {
+		if _, err := r.requireEligible(ctx, version); err != nil {
+			return nil, nil, err
+		}
+	}
+	if !forensic {
+		yanked := false
+		if version.Kind == metadata.ArtifactKindSkill {
+			if sv, svErr := r.repo.GetVersion(ctx, version.Namespace, version.Name, version.Version); svErr == nil && sv != nil {
+				yanked = sv.Yanked
+			}
+		}
+		if reason := withdrawnReason(version.SignatureStatus, version.ScanStatus, yanked); reason != "" {
+			return nil, nil, fmt.Errorf("%w: %s", ErrWithdrawn, reason)
+		}
+	}
 	data, err := r.storage.Retrieve(version.DigestSHA256)
 	if err != nil {
 		return nil, nil, err
+	}
+	if digestHex(data) != version.DigestSHA256 {
+		_ = r.repo.LogAudit(ctx, &metadata.AuditLog{Action: "download.integrity_failure", Namespace: namespace, Name: name, Version: version.Version, Success: false, Message: "stored bytes do not match recorded digest"})
+		return nil, nil, fmt.Errorf("%w: stored bytes do not match recorded digest", ErrIntegrity)
 	}
 	_ = r.repo.IncrementArtifactDownload(ctx, version.ArtifactID, version.Version)
 	return data, version, nil
@@ -221,25 +275,53 @@ func (r *Registry) PromoteArtifact(ctx context.Context, kind, namespace, name, v
 	if err != nil || artifact == nil {
 		return fmt.Errorf("artifact not found")
 	}
-	if err := r.repo.SetArtifactDistTag(ctx, artifact.ID, channel, version, actor); err != nil {
+	v, err := r.repo.GetArtifactVersion(ctx, kind, namespace, name, version)
+	if err != nil {
 		return err
 	}
-	promotion := &metadata.Promotion{Kind: kind, Namespace: namespace, Name: name, Version: version, Channel: channel, Actor: actor}
+	if v == nil {
+		return fmt.Errorf("artifact version not found")
+	}
+	if actor == v.CreatedBy {
+		return fmt.Errorf("%w: %s published this version", ErrSelfPromotion, actor)
+	}
+	if v.SignatureStatus != trust.SigVerified {
+		return fmt.Errorf("promotion requires a server-verified signature (status is %q)", v.SignatureStatus)
+	}
+	if err := r.requireCurrentScanPass(v); err != nil {
+		return err
+	}
+	evidence, err := r.requireEligible(ctx, v)
+	if err != nil {
+		return err
+	}
+	if err := r.repo.SetArtifactDistTagWithEvidence(ctx, artifact.ID, channel, version, actor, evidence.Digest); err != nil {
+		return err
+	}
+	promotion := &metadata.Promotion{Kind: kind, Namespace: namespace, Name: name, Version: version, Channel: channel, Actor: actor, EvidenceDigest: evidence.Digest}
 	if err := r.repo.RecordPromotion(ctx, promotion); err != nil {
 		return err
 	}
+	_ = r.repo.LogAudit(ctx, &metadata.AuditLog{Action: "artifact.promote", Namespace: namespace, Name: name, Version: version, Actor: actor, Success: true,
+		Message: fmt.Sprintf("%s channel=%s evidence=%s signer=%s", kind, channel, evidence.Digest, evidence.SignerKeyID)})
 	r.deliverWebhookEvent(ctx, namespace, "artifact.promoted", promotion)
 	return nil
 }
 
-func (r *Registry) SetArtifactAttestation(ctx context.Context, kind, namespace, name, version, signatureStatus, scanStatus string) error {
-	artifactVersion, err := r.ResolveArtifactVersion(ctx, kind, namespace, name, version)
-	if err != nil {
-		return err
+// requireCurrentScanPass demands server-derived scan status "passed" backed by unexpired evidence.
+func (r *Registry) requireCurrentScanPass(v *metadata.ArtifactVersion) error {
+	if v.ScanStatus != trust.ScanPassed {
+		return fmt.Errorf("a passed scan from verified evidence is required (scan status is %q)", v.ScanStatus)
 	}
-	return r.repo.SetArtifactAttestation(ctx, artifactVersion.ID, signatureStatus, scanStatus)
+	if v.Trust == nil || v.Trust.ScanExpiresAt == nil || !r.now().Before(*v.Trust.ScanExpiresAt) {
+		return fmt.Errorf("scan evidence has expired or is missing; submit fresh signed evidence")
+	}
+	return nil
 }
 
+// CreateArtifactAttestation stores an informational, UNVERIFIED attestation. It
+// is flagged verified=false and never changes any version status; signed
+// evidence goes through SubmitSignedEvidence.
 func (r *Registry) CreateArtifactAttestation(ctx context.Context, kind, namespace, name, version, attestationType, digest, actor string, predicate map[string]interface{}) (*metadata.Attestation, error) {
 	artifactVersion, err := r.ResolveArtifactVersion(ctx, kind, namespace, name, version)
 	if err != nil {
@@ -295,8 +377,10 @@ func (r *Registry) UpsertNamespaceMember(ctx context.Context, namespace, usernam
 	if err := validation.ValidateNamespace(namespace); err != nil {
 		return nil, err
 	}
-	if role != "reader" && role != "maintainer" && role != "owner" {
-		return nil, fmt.Errorf("role must be reader, maintainer, or owner")
+	switch role {
+	case "reader", "consumer", "publisher", "promoter", "maintainer", "owner":
+	default:
+		return nil, fmt.Errorf("role must be reader, consumer, publisher, promoter, maintainer, or owner")
 	}
 	member := &metadata.NamespaceMember{Namespace: namespace, Username: username, Role: role}
 	return member, r.repo.UpsertNamespaceMember(ctx, member)
@@ -316,14 +400,15 @@ func (r *Registry) AuthorizeNamespace(ctx context.Context, namespace, username, 
 		return false, err
 	}
 	if len(members) == 0 {
-		return true, nil
+		// An unclaimed namespace is readable but nobody may write to it until an
+		// administrator adds members; first publisher does not become owner.
+		return requiredRole == "reader", nil
 	}
 	role, err := r.repo.NamespaceRole(ctx, namespace, username)
 	if err != nil {
 		return false, err
 	}
-	ranks := map[string]int{"reader": 1, "maintainer": 2, "owner": 3}
-	return ranks[role] >= ranks[requiredRole], nil
+	return RoleAllows(role, requiredRole), nil
 }
 
 func (r *Registry) CreateWebhook(ctx context.Context, namespace, url string, events []string) (*metadata.Webhook, error) {
@@ -752,4 +837,30 @@ func (r *Registry) GetFollowerCount(ctx context.Context, namespace string) int64
 
 func (r *Registry) GetFollowing(ctx context.Context, follower string) ([]string, error) {
 	return r.repo.GetFollowing(ctx, follower)
+}
+
+// RoleAllows implements the namespace role model. reader < publisher < maintainer < owner
+// form a chain; "promoter" is deliberately outside the chain: it can read and
+// promote/approve/activate but cannot publish, and no publishing role can promote.
+// "consumer" is the least-privileged machine role (installers, admission clients): it may
+// fetch the evidence of a namespace's versions and nothing else, and is not part of the chain.
+// Every other role (chain, promoter) also satisfies "consumer".
+func RoleAllows(role, required string) bool {
+	chain := map[string]int{"reader": 1, "publisher": 2, "maintainer": 3, "owner": 4}
+	if role == "consumer" {
+		return required == "consumer"
+	}
+	if required == "consumer" {
+		_, ok := chain[role]
+		return ok || role == "promoter"
+	}
+	if role == "promoter" {
+		return required == "reader" || required == "promoter"
+	}
+	if required == "promoter" {
+		return false
+	}
+	have, ok := chain[role]
+	need, ok2 := chain[required]
+	return ok && ok2 && have >= need
 }

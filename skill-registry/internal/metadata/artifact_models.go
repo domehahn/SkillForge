@@ -52,6 +52,7 @@ type ArtifactVersion struct {
 	OCIDescriptor    *OCIDescriptor    `json:"oci_descriptor"`
 	SignatureStatus  string            `json:"signature_status"`
 	ScanStatus       string            `json:"scan_status"`
+	Trust            *VersionTrust     `json:"trust,omitempty"`
 	ValidationStatus string            `json:"validation_status"`
 	Source           string            `json:"source"`
 	CreatedBy        string            `json:"created_by"`
@@ -331,6 +332,8 @@ type Promotion struct {
 	Channel   string    `json:"channel"`
 	Actor     string    `json:"actor"`
 	CreatedAt time.Time `json:"created_at"`
+	// EvidenceDigest is the evidence reference ("sha256:...") that justified the promotion.
+	EvidenceDigest string `json:"evidence_digest,omitempty"`
 }
 
 type NamespaceMember struct {
@@ -357,6 +360,11 @@ type Attestation struct {
 	Predicate         map[string]interface{} `json:"predicate,omitempty"`
 	CreatedBy         string                 `json:"created_by"`
 	CreatedAt         time.Time              `json:"created_at"`
+	// Verified is true only when the server verified a DSSE signature over this
+	// attestation against a registered key. Unverified attestations are
+	// informational and never influence a version status.
+	Verified    bool   `json:"verified"`
+	SignerKeyID string `json:"signer_key_id,omitempty"`
 }
 
 const (

@@ -41,7 +41,7 @@ type SkillVersion struct {
 	Manifest             *SkillManifest    `json:"manifest,omitempty"`
 	ValidationStatus     string            `json:"validation_status"`
 	SignatureStatus      string            `json:"signature_status"`
-	SignatureDigest      string            `json:"signature_digest,omitempty"`
+	Trust                *VersionTrust     `json:"trust,omitempty"`
 	Provenance           *Provenance       `json:"provenance,omitempty"`
 	Source               string            `json:"source"` // local, upstream
 	Deprecated           bool              `json:"deprecated"`

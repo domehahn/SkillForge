@@ -131,7 +131,11 @@ type DatabaseConfig struct {
 
 // AuthConfig holds authentication configuration
 type AuthConfig struct {
-	Enabled                  bool         `yaml:"enabled"`
+	Enabled bool `yaml:"enabled"`
+	// InsecureLoopbackDev is the ONLY way to run without authentication: anonymous requests may then
+	// publish and yank, which is why the server must listen on a loopback address and refuses requests
+	// that did not arrive over loopback or carry proxy headers. It has no effect when Enabled is true.
+	InsecureLoopbackDev      bool         `yaml:"insecure_loopback_dev"`
 	BcryptCost               int          `yaml:"bcrypt_cost"`
 	RequireEmailVerification bool         `yaml:"require_email_verification"`
 	Tokens                   []TokenEntry `yaml:"tokens"`
@@ -314,6 +318,9 @@ func applyEnvOverrides(cfg *Config) {
 	if v := os.Getenv("SKILL_REGISTRY_AUTH_ENABLED"); v != "" {
 		cfg.Auth.Enabled = strings.ToLower(v) == "true" || v == "1"
 	}
+	if v := os.Getenv("SKILL_REGISTRY_AUTH_INSECURE_LOOPBACK_DEV"); v != "" {
+		cfg.Auth.InsecureLoopbackDev = strings.ToLower(v) == "true" || v == "1"
+	}
 	if v := os.Getenv("SKILL_REGISTRY_AUTH_BCRYPT_COST"); v != "" {
 		if i, err := strconv.Atoi(v); err == nil {
 			cfg.Auth.BcryptCost = i
@@ -424,6 +431,9 @@ func (cfg *Config) Validate() error {
 	if cfg.Server.Addr == "" {
 		return fmt.Errorf("server.addr must not be empty")
 	}
+	if err := cfg.validateAuthMode(); err != nil {
+		return err
+	}
 	if cfg.Storage.DataDir == "" {
 		return fmt.Errorf("storage.data_dir must not be empty")
 	}
@@ -507,6 +517,38 @@ func (cfg *Config) Validate() error {
 	return nil
 }
 
+// validateAuthMode makes authentication mandatory in every mode. The single exception is the explicit
+// development switch auth.insecure_loopback_dev, which additionally demands a loopback listen address.
+func (cfg *Config) validateAuthMode() error {
+	if cfg.Auth.Enabled {
+		return nil
+	}
+	if !cfg.Auth.InsecureLoopbackDev {
+		return fmt.Errorf("auth.enabled must be true: anonymous publish and yank are not available. " +
+			"For local development on a loopback address only, set auth.insecure_loopback_dev: true explicitly")
+	}
+	host, _, err := net.SplitHostPort(cfg.Server.Addr)
+	if err != nil {
+		return fmt.Errorf("server.addr %q is not host:port: %w", cfg.Server.Addr, err)
+	}
+	if !IsLoopbackHost(host) {
+		return fmt.Errorf("auth.insecure_loopback_dev requires server.addr to name a loopback host (127.0.0.1, ::1 or localhost), got %q", cfg.Server.Addr)
+	}
+	if cfg.Production.Mode || cfg.Production.Enforce {
+		return fmt.Errorf("auth.insecure_loopback_dev is not permitted in production mode")
+	}
+	return nil
+}
+
+// IsLoopbackHost reports whether host is localhost or a loopback IP literal. An empty host (":8080") listens on every interface and is not loopback.
+func IsLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
 // ProductionIssues returns configuration gaps that matter for production operation.
 func (cfg *Config) ProductionIssues() []string {
 	var issues []string
@@ -521,6 +563,9 @@ func (cfg *Config) ProductionIssues() []string {
 	}
 	if !cfg.Auth.Enabled {
 		issues = append(issues, "auth.enabled must be true")
+	}
+	if cfg.Auth.InsecureLoopbackDev {
+		issues = append(issues, "auth.insecure_loopback_dev must not be set")
 	}
 	if cfg.Auth.BcryptCost < 12 {
 		issues = append(issues, "auth.bcrypt_cost should be at least 12")

@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -228,11 +227,14 @@ func TestBackupAndRestore_FullLifecycle(t *testing.T) {
 	dlReq, _ := http.NewRequest("GET", restoredSrv.URL+"/api/v1/skills/br-ns/br-skill/versions/1.0.0/download", nil)
 	dlReq.Header.Set("Authorization", "Bearer "+token.Token)
 	dlResp, err := http.DefaultClient.Do(dlReq)
-	if err != nil || dlResp.StatusCode != http.StatusOK {
-		t.Fatalf("restored download failed: status=%v", dlResp.Status)
+	if err != nil || dlResp.StatusCode != http.StatusGone {
+		t.Fatalf("restored yanked version must be refused with 410, got err=%v", err)
 	}
-	downloadedBytes, _ := io.ReadAll(dlResp.Body)
 	dlResp.Body.Close()
+	downloadedBytes, err := restoredStore.Retrieve(digest)
+	if err != nil {
+		t.Fatalf("restored blob unreadable: %v", err)
+	}
 
 	dlHash := sha256.Sum256(downloadedBytes)
 	dlDigest := hex.EncodeToString(dlHash[:])
