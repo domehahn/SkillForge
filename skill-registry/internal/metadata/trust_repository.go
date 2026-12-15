@@ -33,6 +33,9 @@ type TrustedKey struct {
 	StatusBy     string     `json:"status_by,omitempty"`
 	StatusAt     *time.Time `json:"status_at,omitempty"`
 	ReplacedBy   string     `json:"replaced_by,omitempty"`
+	// OverlapUntil is set when a key is retired by rotation: until then the retired key still
+	// verifies NEW submissions (rollover window for CI that has not switched keys yet).
+	OverlapUntil *time.Time `json:"overlap_until,omitempty"`
 }
 
 // VersionTrust is the server-derived verification record of an artifact version.
@@ -48,6 +51,13 @@ type VersionTrust struct {
 	ScanIssuedAt        *time.Time `json:"scan_issued_at,omitempty"`
 	ScanExpiresAt       *time.Time `json:"scan_expires_at,omitempty"`
 	ScanEvidenceDigest  string     `json:"scan_evidence_digest,omitempty"`
+	// ScanEvidenceRef / ProvenanceRef are the digests ("sha256:...") of the immutable evidence
+	// references the verifier accepted for this version. They are only written by the
+	// verification code paths and are what consumers fetch via the digest-bound evidence endpoint.
+	ScanEvidenceRef string `json:"scan_evidence_ref,omitempty"`
+	ProvenanceRef   string `json:"provenance_ref,omitempty"`
+	// ProvenanceRaw carries the exact provenance envelope bytes while a version is being created.
+	ProvenanceRaw []byte `json:"-"`
 }
 
 func migrateServerVerifiedTrust(tx *sql.Tx) error {
@@ -116,14 +126,18 @@ func firstLine(s string) string {
 // ---- trusted keys ----
 
 const trustedKeyColumns = `id, namespace, key_id, public_key, usage, status, description, not_after, created_by, created_at,
-	status_reason, status_by, status_at, replaced_by`
+	status_reason, status_by, status_at, replaced_by, overlap_until`
 
 func scanTrustedKey(row interface{ Scan(...interface{}) error }) (*TrustedKey, error) {
 	var k TrustedKey
-	var notAfter, statusAt sql.NullTime
+	var notAfter, statusAt, overlap sql.NullTime
 	if err := row.Scan(&k.ID, &k.Namespace, &k.KeyID, &k.PublicKey, &k.Usage, &k.Status, &k.Description, &notAfter,
-		&k.CreatedBy, &k.CreatedAt, &k.StatusReason, &k.StatusBy, &statusAt, &k.ReplacedBy); err != nil {
+		&k.CreatedBy, &k.CreatedAt, &k.StatusReason, &k.StatusBy, &statusAt, &k.ReplacedBy, &overlap); err != nil {
 		return nil, err
+	}
+	if overlap.Valid {
+		t := overlap.Time.UTC()
+		k.OverlapUntil = &t
 	}
 	if notAfter.Valid {
 		t := notAfter.Time.UTC()
@@ -293,6 +307,11 @@ func transitionKeyTx(ctx context.Context, tx *sql.Tx, namespace, keyID, to, reas
 		scans = append(scans, v)
 	}
 	scanRows.Close()
+	// Evidence this key signed is no longer served to consumers. The envelope stays untouched.
+	if _, err := tx.ExecContext(ctx, `UPDATE evidence_refs SET status = 'revoked', status_reason = ? WHERE namespace = ? AND signer_key_id = ? AND status IN ('accepted', 'superseded')`,
+		"signing key revoked: "+reason, namespace, keyID); err != nil {
+		return nil, err
+	}
 	for _, v := range sigs {
 		res, err := tx.ExecContext(ctx, `UPDATE artifact_versions SET signature_status = 'rejected' WHERE kind = ? AND namespace = ? AND name = ? AND version = ? AND signature_status = 'verified'`, v.kind, namespace, v.name, v.version)
 		if err != nil {
@@ -317,8 +336,10 @@ func transitionKeyTx(ctx context.Context, tx *sql.Tx, namespace, keyID, to, reas
 	return impact, nil
 }
 
-// RotateTrustedKey registers the replacement and retires the old key atomically.
-func (r *Repository) RotateTrustedKey(ctx context.Context, namespace, oldKeyID string, replacement *TrustedKey, actor string) error {
+// RotateTrustedKey registers the replacement and retires the old key atomically. A positive
+// overlap keeps the retired key usable for NEW submissions until now+overlap (never past its own
+// not_after); verifications that already happened are unaffected either way.
+func (r *Repository) RotateTrustedKey(ctx context.Context, namespace, oldKeyID string, replacement *TrustedKey, actor string, overlap time.Duration) error {
 	return retryBusy(func() error {
 		tx, err := r.db.BeginTx(ctx, nil)
 		if err != nil {
@@ -331,6 +352,19 @@ func (r *Repository) RotateTrustedKey(ctx context.Context, namespace, oldKeyID s
 		if _, err := transitionKeyTx(ctx, tx, namespace, oldKeyID, trust.KeyStatusRetired, "rotated", actor, replacement.KeyID); err != nil {
 			return err
 		}
+		if overlap > 0 {
+			until := time.Now().UTC().Add(overlap)
+			var notAfter sql.NullTime
+			if err := tx.QueryRowContext(ctx, `SELECT not_after FROM trusted_keys WHERE namespace = ? AND key_id = ?`, namespace, oldKeyID).Scan(&notAfter); err != nil {
+				return err
+			}
+			if notAfter.Valid && notAfter.Time.Before(until) {
+				until = notAfter.Time.UTC()
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE trusted_keys SET overlap_until = ? WHERE namespace = ? AND key_id = ?`, until, namespace, oldKeyID); err != nil {
+				return err
+			}
+		}
 		return tx.Commit()
 	})
 }
@@ -342,10 +376,11 @@ func (r *Repository) GetVersionTrust(ctx context.Context, kind, namespace, name,
 	var sigAt, scanAt, issued, expires sql.NullTime
 	err := r.db.QueryRowContext(ctx, `
 		SELECT signer_key_id, signature_verified_at, source_repository, source_commit, builder,
-			scan_key_id, scan_verified_at, scan_issued_at, scan_expires_at, scan_evidence_digest
+			scan_key_id, scan_verified_at, scan_issued_at, scan_expires_at, scan_evidence_digest,
+			scan_evidence_ref, provenance_ref
 		FROM version_trust WHERE kind = ? AND namespace = ? AND name = ? AND version = ?
 	`, kind, namespace, name, version).Scan(&t.SignerKeyID, &sigAt, &t.SourceRepository, &t.SourceCommit, &t.Builder,
-		&t.ScanSignerKeyID, &scanAt, &issued, &expires, &t.ScanEvidenceDigest)
+		&t.ScanSignerKeyID, &scanAt, &issued, &expires, &t.ScanEvidenceDigest, &t.ScanEvidenceRef, &t.ProvenanceRef)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -376,11 +411,11 @@ func upsertProvenanceTrust(ctx context.Context, db execer, kind, namespace, name
 
 // ApplyProvenance records a successful signature verification for an existing version.
 // It is the only place that moves signature_status to "verified" after creation.
-func (r *Repository) ApplyProvenance(ctx context.Context, kind, namespace, name, version string, res *trust.ProvenanceResult, at time.Time) error {
-	return retryBusy(func() error { return r.applyProvenance(ctx, kind, namespace, name, version, res, at) })
+func (r *Repository) ApplyProvenance(ctx context.Context, kind, namespace, name, version string, res *trust.ProvenanceResult, at time.Time, raw []byte, actor string) error {
+	return retryBusy(func() error { return r.applyProvenance(ctx, kind, namespace, name, version, res, at, raw, actor) })
 }
 
-func (r *Repository) applyProvenance(ctx context.Context, kind, namespace, name, version string, res *trust.ProvenanceResult, at time.Time) error {
+func (r *Repository) applyProvenance(ctx context.Context, kind, namespace, name, version string, res *trust.ProvenanceResult, at time.Time, raw []byte, actor string) error {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -414,16 +449,28 @@ func (r *Repository) applyProvenance(ctx context.Context, kind, namespace, name,
 	if err := upsertProvenanceTrust(ctx, tx, kind, namespace, name, version, res, at); err != nil {
 		return err
 	}
+	var digest string
+	if err := tx.QueryRowContext(ctx, `SELECT digest_sha256 FROM artifact_versions WHERE kind = ? AND namespace = ? AND name = ? AND version = ?`,
+		kind, namespace, name, version).Scan(&digest); err != nil {
+		return err
+	}
+	if err := storeProvenanceRef(ctx, tx, kind, namespace, name, version, digest, res.KeyID, raw, at, actor); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
 // ApplyScanEvidence records the scan status derived from verified evidence.
 // Transitions follow the scan state machine; a refresh of "passed" needs strictly newer evidence.
-func (r *Repository) ApplyScanEvidence(ctx context.Context, kind, namespace, name, version string, res *trust.EvidenceResult, at time.Time) error {
-	return retryBusy(func() error { return r.applyScanEvidence(ctx, kind, namespace, name, version, res, at) })
+//
+// The accepted envelope is stored as a new immutable evidence reference in the same transaction and
+// the version record is pointed at it; the previously accepted reference (if any) is marked superseded
+// but never modified or deleted.
+func (r *Repository) ApplyScanEvidence(ctx context.Context, kind, namespace, name, version string, res *trust.EvidenceResult, at time.Time, raw []byte, actor string) error {
+	return retryBusy(func() error { return r.applyScanEvidence(ctx, kind, namespace, name, version, res, at, raw, actor) })
 }
 
-func (r *Repository) applyScanEvidence(ctx context.Context, kind, namespace, name, version string, res *trust.EvidenceResult, at time.Time) error {
+func (r *Repository) applyScanEvidence(ctx context.Context, kind, namespace, name, version string, res *trust.EvidenceResult, at time.Time, raw []byte, actor string) error {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -465,6 +512,31 @@ func (r *Repository) applyScanEvidence(ctx context.Context, kind, namespace, nam
 			scan_verified_at = excluded.scan_verified_at, scan_issued_at = excluded.scan_issued_at,
 			scan_expires_at = excluded.scan_expires_at, scan_evidence_digest = excluded.scan_evidence_digest
 	`, kind, namespace, name, version, res.KeyID, at.UTC(), res.IssuedAt.UTC(), res.ExpiresAt.UTC(), res.EvidenceDigest); err != nil {
+		return err
+	}
+	var versionDigest, prevRef string
+	if err := tx.QueryRowContext(ctx, `SELECT digest_sha256 FROM artifact_versions WHERE kind = ? AND namespace = ? AND name = ? AND version = ?`,
+		kind, namespace, name, version).Scan(&versionDigest); err != nil {
+		return err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT scan_evidence_ref FROM version_trust WHERE kind = ? AND namespace = ? AND name = ? AND version = ?`,
+		kind, namespace, name, version).Scan(&prevRef); err != nil {
+		return err
+	}
+	ref, _, err := insertEvidenceRef(ctx, tx, &EvidenceRef{Kind: kind, Namespace: namespace, Name: name, Version: version, Type: EvidenceTypeScan,
+		PayloadType: trust.PayloadTypeEvidenceV1, SubjectDigest: versionDigest, SignerKeyID: res.KeyID, AcceptedAt: at, AcceptedBy: actor, Envelope: raw})
+	if err != nil {
+		return err
+	}
+	if prevRef != "" && prevRef != ref.Digest {
+		if _, err := tx.ExecContext(ctx, `UPDATE evidence_refs SET status = 'superseded', status_reason = ?
+			WHERE kind = ? AND namespace = ? AND name = ? AND version = ? AND digest = ? AND status = 'accepted'`,
+			"superseded by "+ref.Digest, kind, namespace, name, version, prevRef); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE version_trust SET scan_evidence_ref = ? WHERE kind = ? AND namespace = ? AND name = ? AND version = ?`,
+		ref.Digest, kind, namespace, name, version); err != nil {
 		return err
 	}
 	return tx.Commit()

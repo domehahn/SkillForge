@@ -164,7 +164,7 @@ func (h *Handler) DownloadArtifact(w http.ResponseWriter, r *http.Request) {
 		data, version, err = h.registry.DownloadArtifact(r.Context(), kind, namespace, name, ref)
 	}
 	if err != nil {
-		if errors.Is(err, registry.ErrWithdrawn) || errors.Is(err, registry.ErrIntegrity) {
+		if errors.Is(err, registry.ErrWithdrawn) || errors.Is(err, registry.ErrIntegrity) || errors.Is(err, registry.ErrNotEligible) {
 			writeTrustError(w, err, "DOWNLOAD_FAILED")
 			return
 		}

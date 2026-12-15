@@ -158,12 +158,16 @@ func TestEvidenceDrivesScanStatusAndTransitions(t *testing.T) {
 	if err := submit(a.ev.Evidence(first)); err != nil || scan() != trust.ScanPassed {
 		t.Fatalf("passing evidence: err=%v scan=%s", err, scan())
 	}
-	// Replay of the same evidence is refused (not strictly newer), newer evidence refreshes.
-	if err := submit(a.ev.Evidence(first)); err == nil {
-		t.Error("replayed evidence must be refused")
+	// Identical bytes are an idempotent no-op; newer evidence creates a NEW reference and supersedes the old one;
+	// the superseded envelope can never be replayed to roll the version back.
+	if err := submit(a.ev.Evidence(first)); err != nil {
+		t.Errorf("identical evidence must be idempotent: %v", err)
 	}
 	if err := submit(a.ev.Evidence(trusttest.PassingEvidence(d, "hello-skill", "1.0.0", clock.Add(-time.Hour)))); err != nil {
 		t.Errorf("newer evidence must refresh: %v", err)
+	}
+	if err := submit(a.ev.Evidence(first)); !errors.Is(err, ErrEvidenceReplay) {
+		t.Errorf("replaying superseded evidence must be refused as replay, got %v", err)
 	}
 	// A failing result downgrades, and failed is terminal.
 	bad := trusttest.PassingEvidence(d, "hello-skill", "1.0.0", clock.Add(-30*time.Minute))
@@ -186,9 +190,9 @@ func TestSignatureTransitionsAreOneWay(t *testing.T) {
 	if _, err := reg.SubmitSignedEvidence(ctx, "skill", "test", "hello-skill", "1.0.0", &env, "ci"); err != nil {
 		t.Fatal(err)
 	}
-	// verified -> verified is not a transition.
-	if _, err := reg.SubmitSignedEvidence(ctx, "skill", "test", "hello-skill", "1.0.0", &env, "ci"); err == nil {
-		t.Error("re-verifying a verified version must be refused")
+	// verified -> verified is not a transition; the identical envelope is an idempotent no-op.
+	if out, err := reg.SubmitSignedEvidence(ctx, "skill", "test", "hello-skill", "1.0.0", &env, "ci"); err != nil || !out.Idempotent {
+		t.Errorf("identical provenance must be idempotent: %+v %v", out, err)
 	}
 	// Legacy skill row stays in sync.
 	if v, _ := reg.GetVersion(ctx, "test", "hello-skill", "1.0.0"); v.SignatureStatus != trust.SigVerified {
@@ -201,7 +205,7 @@ func TestSignatureTransitionsAreOneWay(t *testing.T) {
 	if v, _ := reg.GetVersion(ctx, "test", "hello-skill", "1.0.0"); v.SignatureStatus != trust.SigRejected {
 		t.Errorf("revocation must reject, got %s", v.SignatureStatus)
 	}
-	if err := reg.repo.ApplyProvenance(ctx, "skill", "test", "hello-skill", "1.0.0", &trust.ProvenanceResult{KeyID: a.prov.KeyID}, time.Now()); err == nil {
+	if err := reg.repo.ApplyProvenance(ctx, "skill", "test", "hello-skill", "1.0.0", &trust.ProvenanceResult{KeyID: a.prov.KeyID}, time.Now(), []byte(`{}`), "x"); err == nil {
 		t.Error("rejected -> verified must be impossible")
 	}
 }
@@ -231,7 +235,7 @@ func TestKeyRevocationCascadeRotationAndRegistrationRules(t *testing.T) {
 
 	// Rotation retires the old key (existing verifications stay) and the old key can't verify new submissions.
 	next := trusttest.NewSigner()
-	if _, err := reg.RotateTrustedKey(ctx, "test", a.prov.KeyID, next.PubB64, nil, "rotated", "admin"); err != nil {
+	if _, err := reg.RotateTrustedKey(ctx, "test", a.prov.KeyID, next.PubB64, nil, "rotated", "admin", 0); err != nil {
 		t.Fatal(err)
 	}
 	if v, _ := reg.GetVersion(ctx, "test", "hello-skill", "1.0.0"); v.SignatureStatus != trust.SigVerified {

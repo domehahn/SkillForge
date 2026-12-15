@@ -181,7 +181,7 @@ func (r *Registry) Publish(ctx context.Context, namespace, name, version string,
 	}
 	if provRes != nil {
 		skillVersion.SignatureStatus = trust.SigVerified
-		skillVersion.Trust = versionTrustFrom(provRes, r.now())
+		skillVersion.Trust = versionTrustFrom(provRes, r.now(), opts.ProvenanceEnvelope)
 		skillVersion.Provenance = &metadata.Provenance{SourceRepository: provRes.SourceRepository, SourceCommit: provRes.SourceCommit,
 			BuilderIdentity: provRes.Builder, BuildTimestamp: provRes.BuiltAt, PackageDigest: digest}
 	}
@@ -198,9 +198,7 @@ func (r *Registry) Publish(ctx context.Context, namespace, name, version string,
 	if err := r.repo.CreateVersion(ctx, skillVersion); err != nil {
 		return nil, fmt.Errorf("failed to create version: %w", err)
 	}
-	if err := r.repo.SetDistTag(ctx, namespace, name, "latest", latest, opts.CreatedBy); err != nil {
-		return nil, fmt.Errorf("failed to update latest dist-tag: %w", err)
-	}
+	// "latest" stays a hint (skills.latest_version, updated by CreateOrUpdateSkill); no dist-tag moves at publish.
 	if err := r.mirrorSkillArtifact(ctx, skill, skillVersion, opts.CreatedBy); err != nil {
 		return nil, fmt.Errorf("failed to mirror skill artifact: %w", err)
 	}
@@ -308,7 +306,7 @@ func (r *Registry) mirrorSkillArtifact(ctx context.Context, skill *metadata.Skil
 			return err
 		}
 	}
-	return r.repo.SetArtifactDistTag(ctx, artifact.ID, "latest", version.Version, actor)
+	return nil
 }
 
 // GetSkill retrieves a skill with its versions
@@ -372,6 +370,19 @@ func (r *Registry) download(ctx context.Context, namespace, name, version string
 	skillVersion, err := r.GetVersion(ctx, namespace, name, version)
 	if err != nil {
 		return nil, nil, err
+	}
+	if !forensic && skillVersion.Version != version {
+		// A floating tag may only hand out a version that is verified and carries an accepted evidence reference.
+		av, avErr := r.repo.GetArtifactVersion(ctx, metadata.ArtifactKindSkill, namespace, name, skillVersion.Version)
+		if avErr != nil {
+			return nil, nil, avErr
+		}
+		if av == nil {
+			return nil, nil, fmt.Errorf("%w: tag %q points to a version without a trust record", ErrNotEligible, version)
+		}
+		if _, err := r.requireEligible(ctx, av); err != nil {
+			return nil, nil, err
+		}
 	}
 	if !forensic {
 		scan := trust.ScanPending
@@ -446,12 +457,24 @@ func (r *Registry) SetDistTag(ctx context.Context, namespace, name, tag, version
 	if err := r.requireCurrentScanPass(av); err != nil {
 		return err
 	}
+	evidence, err := r.requireEligible(ctx, av)
+	if err != nil {
+		return err
+	}
 	if err := r.repo.SetDistTag(ctx, namespace, name, tag, version, actor); err != nil {
+		return err
+	}
+	if artifact, err := r.repo.GetArtifact(ctx, metadata.ArtifactKindSkill, namespace, name); err == nil && artifact != nil {
+		if err := r.repo.SetArtifactDistTagWithEvidence(ctx, artifact.ID, tag, version, actor, evidence.Digest); err != nil {
+			return err
+		}
+	}
+	if err := r.repo.RecordPromotion(ctx, &metadata.Promotion{Kind: metadata.ArtifactKindSkill, Namespace: namespace, Name: name, Version: version, Channel: tag, Actor: actor, EvidenceDigest: evidence.Digest}); err != nil {
 		return err
 	}
 	return r.repo.LogAudit(ctx, &metadata.AuditLog{
 		Action: "dist-tag", Namespace: namespace, Name: name, Version: version,
-		Actor: actor, Success: true, Message: tag,
+		Actor: actor, Success: true, Message: tag + " evidence=" + evidence.Digest,
 	})
 }
 

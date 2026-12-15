@@ -112,14 +112,13 @@ func (r *Registry) PublishArtifactWithProvenance(ctx context.Context, kind, name
 	}
 	if provRes != nil {
 		artifactVersion.SignatureStatus = trust.SigVerified
-		artifactVersion.Trust = versionTrustFrom(provRes, r.now())
+		artifactVersion.Trust = versionTrustFrom(provRes, r.now(), env)
 	}
 	if err := r.repo.CreateArtifactVersion(ctx, artifactVersion); err != nil {
 		return nil, err
 	}
-	if err := r.repo.SetArtifactDistTag(ctx, artifact.ID, "latest", version, actor); err != nil {
-		return nil, err
-	}
+	// No dist-tag moves at publish: "latest" is only a hint (artifacts.latest_version), floating
+	// tags are written solely by promotion, which demands a verified signature and accepted evidence.
 	_ = r.repo.LogAudit(ctx, &metadata.AuditLog{Action: "artifact.publish", Namespace: namespace, Name: name, Version: version, Actor: actor, Success: true, Message: kind})
 	r.deliverWebhookEvent(ctx, namespace, "artifact.published", map[string]interface{}{"artifact": artifact, "version": artifactVersion})
 	if members, err := r.repo.ListNamespaceMembers(ctx, namespace); err == nil {
@@ -225,6 +224,13 @@ func (r *Registry) downloadArtifact(ctx context.Context, kind, namespace, name, 
 	if version == nil {
 		return nil, nil, fmt.Errorf("artifact version or tag not found")
 	}
+	// A floating reference (tag, range, "latest") is a hint: it may only hand out a version that is verified
+	// and carries an accepted evidence reference. An explicit version keeps the existing withdrawal rules.
+	if !forensic && ref != version.Version {
+		if _, err := r.requireEligible(ctx, version); err != nil {
+			return nil, nil, err
+		}
+	}
 	if !forensic {
 		yanked := false
 		if version.Kind == metadata.ArtifactKindSkill {
@@ -285,13 +291,19 @@ func (r *Registry) PromoteArtifact(ctx context.Context, kind, namespace, name, v
 	if err := r.requireCurrentScanPass(v); err != nil {
 		return err
 	}
-	if err := r.repo.SetArtifactDistTag(ctx, artifact.ID, channel, version, actor); err != nil {
+	evidence, err := r.requireEligible(ctx, v)
+	if err != nil {
 		return err
 	}
-	promotion := &metadata.Promotion{Kind: kind, Namespace: namespace, Name: name, Version: version, Channel: channel, Actor: actor}
+	if err := r.repo.SetArtifactDistTagWithEvidence(ctx, artifact.ID, channel, version, actor, evidence.Digest); err != nil {
+		return err
+	}
+	promotion := &metadata.Promotion{Kind: kind, Namespace: namespace, Name: name, Version: version, Channel: channel, Actor: actor, EvidenceDigest: evidence.Digest}
 	if err := r.repo.RecordPromotion(ctx, promotion); err != nil {
 		return err
 	}
+	_ = r.repo.LogAudit(ctx, &metadata.AuditLog{Action: "artifact.promote", Namespace: namespace, Name: name, Version: version, Actor: actor, Success: true,
+		Message: fmt.Sprintf("%s channel=%s evidence=%s signer=%s", kind, channel, evidence.Digest, evidence.SignerKeyID)})
 	r.deliverWebhookEvent(ctx, namespace, "artifact.promoted", promotion)
 	return nil
 }
@@ -366,9 +378,9 @@ func (r *Registry) UpsertNamespaceMember(ctx context.Context, namespace, usernam
 		return nil, err
 	}
 	switch role {
-	case "reader", "publisher", "promoter", "maintainer", "owner":
+	case "reader", "consumer", "publisher", "promoter", "maintainer", "owner":
 	default:
-		return nil, fmt.Errorf("role must be reader, publisher, promoter, maintainer, or owner")
+		return nil, fmt.Errorf("role must be reader, consumer, publisher, promoter, maintainer, or owner")
 	}
 	member := &metadata.NamespaceMember{Namespace: namespace, Username: username, Role: role}
 	return member, r.repo.UpsertNamespaceMember(ctx, member)
@@ -830,8 +842,18 @@ func (r *Registry) GetFollowing(ctx context.Context, follower string) ([]string,
 // RoleAllows implements the namespace role model. reader < publisher < maintainer < owner
 // form a chain; "promoter" is deliberately outside the chain: it can read and
 // promote/approve/activate but cannot publish, and no publishing role can promote.
+// "consumer" is the least-privileged machine role (installers, admission clients): it may
+// fetch the evidence of a namespace's versions and nothing else, and is not part of the chain.
+// Every other role (chain, promoter) also satisfies "consumer".
 func RoleAllows(role, required string) bool {
 	chain := map[string]int{"reader": 1, "publisher": 2, "maintainer": 3, "owner": 4}
+	if role == "consumer" {
+		return required == "consumer"
+	}
+	if required == "consumer" {
+		_, ok := chain[role]
+		return ok || role == "promoter"
+	}
 	if role == "promoter" {
 		return required == "reader" || required == "promoter"
 	}

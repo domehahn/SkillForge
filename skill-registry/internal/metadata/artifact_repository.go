@@ -185,7 +185,7 @@ func (r *Repository) CreateArtifactVersion(ctx context.Context, v *ArtifactVersi
 		return err
 	}
 	if v.Trust != nil && v.Trust.SignerKeyID != "" {
-		if err := upsertCreationTrust(ctx, tx, v.Kind, v.Namespace, v.Name, v.Version, v.Trust); err != nil {
+		if err := upsertCreationTrust(ctx, tx, v.Kind, v.Namespace, v.Name, v.Version, v.DigestSHA256, v.CreatedBy, v.Trust); err != nil {
 			return err
 		}
 	}
@@ -212,15 +212,20 @@ func validateInitialTrust(signature, scan string, t *VersionTrust) error {
 	}
 }
 
-func upsertCreationTrust(ctx context.Context, db execer, kind, namespace, name, version string, t *VersionTrust) error {
-	_, err := db.ExecContext(ctx, `
+func upsertCreationTrust(ctx context.Context, db execer, kind, namespace, name, version, digestHex, actor string, t *VersionTrust) error {
+	if _, err := db.ExecContext(ctx, `
 		INSERT INTO version_trust (kind, namespace, name, version, signer_key_id, signature_verified_at, source_repository, source_commit, builder)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(kind, namespace, name, version) DO UPDATE SET signer_key_id = excluded.signer_key_id,
 			signature_verified_at = excluded.signature_verified_at, source_repository = excluded.source_repository,
 			source_commit = excluded.source_commit, builder = excluded.builder
-	`, kind, namespace, name, version, t.SignerKeyID, t.SignatureVerifiedAt.UTC(), t.SourceRepository, t.SourceCommit, t.Builder)
-	return err
+	`, kind, namespace, name, version, t.SignerKeyID, t.SignatureVerifiedAt.UTC(), t.SourceRepository, t.SourceCommit, t.Builder); err != nil {
+		return err
+	}
+	if len(t.ProvenanceRaw) == 0 {
+		return nil
+	}
+	return storeProvenanceRef(ctx, db, kind, namespace, name, version, digestHex, t.SignerKeyID, t.ProvenanceRaw, t.SignatureVerifiedAt.UTC(), actor)
 }
 
 func (r *Repository) GetArtifactVersion(ctx context.Context, kind, namespace, name, version string) (*ArtifactVersion, error) {
@@ -330,6 +335,11 @@ func (r *Repository) DeleteArtifactVersion(ctx context.Context, kind, namespace,
 	if _, err := tx.ExecContext(ctx, `DELETE FROM promotions WHERE kind = ? AND namespace = ? AND name = ? AND version = ?`, kind, namespace, name, version); err != nil {
 		return err
 	}
+	// The pointers go with the version; the evidence references themselves are immutable and stay
+	// for forensics, but a re-published version can never inherit them (subject digest binding).
+	if _, err := tx.ExecContext(ctx, `DELETE FROM version_trust WHERE kind = ? AND namespace = ? AND name = ? AND version = ?`, kind, namespace, name, version); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM artifact_versions WHERE id = ?`, versionID); err != nil {
 		return err
 	}
@@ -361,6 +371,12 @@ func (r *Repository) DeleteArtifactVersion(ctx context.Context, kind, namespace,
 }
 
 func (r *Repository) SetArtifactDistTag(ctx context.Context, artifactID int64, tag, version, actor string) error {
+	return r.SetArtifactDistTagWithEvidence(ctx, artifactID, tag, version, actor, "")
+}
+
+// SetArtifactDistTagWithEvidence moves a tag and records the digest of the evidence reference the
+// promotion was based on (the promoted state is verifiable: tag -> version -> evidence digest).
+func (r *Repository) SetArtifactDistTagWithEvidence(ctx context.Context, artifactID int64, tag, version, actor, evidenceDigest string) error {
 	var exists int
 	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM artifact_versions WHERE artifact_id = ? AND version = ?`, artifactID, version).Scan(&exists); err != nil {
 		return err
@@ -370,10 +386,11 @@ func (r *Repository) SetArtifactDistTag(ctx context.Context, artifactID int64, t
 	}
 	now := time.Now()
 	_, err := r.db.ExecContext(ctx, `
-		INSERT INTO artifact_dist_tags (artifact_id, tag, version, updated_at, updated_by)
-		VALUES (?, ?, ?, ?, ?) ON CONFLICT(artifact_id, tag) DO UPDATE SET
-		version = excluded.version, updated_at = excluded.updated_at, updated_by = excluded.updated_by
-	`, artifactID, tag, version, now, actor)
+		INSERT INTO artifact_dist_tags (artifact_id, tag, version, updated_at, updated_by, evidence_digest)
+		VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(artifact_id, tag) DO UPDATE SET
+		version = excluded.version, updated_at = excluded.updated_at, updated_by = excluded.updated_by,
+		evidence_digest = excluded.evidence_digest
+	`, artifactID, tag, version, now, actor, evidenceDigest)
 	if err == nil && tag == "latest" {
 		_, err = r.db.ExecContext(ctx, `UPDATE artifacts SET latest_version = ?, updated_at = ? WHERE id = ?`, version, now, artifactID)
 	}
@@ -494,12 +511,12 @@ func (r *Repository) ArtifactDownloadCount(ctx context.Context, artifactID int64
 
 func (r *Repository) RecordPromotion(ctx context.Context, p *Promotion) error {
 	p.CreatedAt = time.Now()
-	return r.db.QueryRowContext(ctx, `INSERT INTO promotions (kind, namespace, name, version, channel, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-		p.Kind, p.Namespace, p.Name, p.Version, p.Channel, p.Actor, p.CreatedAt).Scan(&p.ID)
+	return r.db.QueryRowContext(ctx, `INSERT INTO promotions (kind, namespace, name, version, channel, actor, created_at, evidence_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+		p.Kind, p.Namespace, p.Name, p.Version, p.Channel, p.Actor, p.CreatedAt, p.EvidenceDigest).Scan(&p.ID)
 }
 
 func (r *Repository) ListPromotions(ctx context.Context, kind, namespace, name string) ([]Promotion, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT id, kind, namespace, name, version, channel, actor, created_at FROM promotions WHERE kind = ? AND namespace = ? AND name = ? ORDER BY created_at DESC`, kind, namespace, name)
+	rows, err := r.db.QueryContext(ctx, `SELECT id, kind, namespace, name, version, channel, COALESCE(actor, ''), created_at, evidence_digest FROM promotions WHERE kind = ? AND namespace = ? AND name = ? ORDER BY created_at DESC`, kind, namespace, name)
 	if err != nil {
 		return nil, err
 	}
@@ -507,7 +524,7 @@ func (r *Repository) ListPromotions(ctx context.Context, kind, namespace, name s
 	var promotions []Promotion
 	for rows.Next() {
 		var promotion Promotion
-		if err := rows.Scan(&promotion.ID, &promotion.Kind, &promotion.Namespace, &promotion.Name, &promotion.Version, &promotion.Channel, &promotion.Actor, &promotion.CreatedAt); err != nil {
+		if err := rows.Scan(&promotion.ID, &promotion.Kind, &promotion.Namespace, &promotion.Name, &promotion.Version, &promotion.Channel, &promotion.Actor, &promotion.CreatedAt, &promotion.EvidenceDigest); err != nil {
 			return nil, err
 		}
 		promotions = append(promotions, promotion)

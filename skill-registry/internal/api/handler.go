@@ -94,6 +94,15 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 		r.Get("/auth/verify-email", h.VerifyEmail)
 		r.Post("/auth/verify-email", h.VerifyEmail)
 
+		// Evidence retrieval: authenticated and authorised per namespace (consumer role), never public.
+		r.Group(func(r chi.Router) {
+			r.Use(h.auth.Middleware("read"))
+			r.Get("/skills/{namespace}/{name}/versions/{version}/evidence", h.ListEvidence)
+			r.Get("/skills/{namespace}/{name}/versions/{version}/evidence/{digest}", h.GetEvidence)
+			r.Get("/artifacts/{kind}/{namespace}/{name}/versions/{version}/evidence", h.ListEvidence)
+			r.Get("/artifacts/{kind}/{namespace}/{name}/versions/{version}/evidence/{digest}", h.GetEvidence)
+		})
+
 		// Public read endpoints (no auth required)
 		r.Group(func(r chi.Router) {
 			r.Use(h.auth.Middleware())
@@ -108,6 +117,7 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 			r.Get("/skills", h.ListSkills)
 			r.Get("/skills/{namespace}/{name}", h.GetSkill)
 			r.Get("/skills/{namespace}/{name}/resolve", h.ResolveSkill)
+			r.Get("/artifacts/{kind}/{namespace}/{name}/resolve", h.ResolveArtifact)
 			r.Get("/skills/{namespace}/{name}/dist-tags", h.ListDistTags)
 			r.Get("/skills/{namespace}/{name}/versions/{version}", h.GetVersion)
 			r.Get("/skills/{namespace}/{name}/versions/{version}/download", h.Download)
@@ -464,35 +474,6 @@ func (h *Handler) ListSkills(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	WriteJSON(w, http.StatusOK, registryapi.SearchResponse{Results: results, Total: skills.Total})
-}
-
-func (h *Handler) ResolveSkill(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	namespace := chi.URLParam(r, "namespace")
-	name := chi.URLParam(r, "name")
-	constraint := r.URL.Query().Get("constraint")
-	if constraint == "" {
-		constraint = "*"
-	}
-	_, versions, err := h.registry.GetSkill(ctx, namespace, name)
-	if err != nil {
-		WriteError(w, http.StatusNotFound, "SKILL_NOT_FOUND", err.Error())
-		return
-	}
-	resolved := resolveAPIVersion(versions, constraint)
-	if resolved == nil {
-		WriteError(w, http.StatusNotFound, "NO_MATCHING_VERSION", "no version satisfies the requested constraint")
-		return
-	}
-	WriteJSON(w, http.StatusOK, registryapi.ResolveResponse{
-		Namespace:      namespace,
-		Name:           name,
-		Version:        resolved.Version,
-		DownloadURL:    h.downloadURL(r, namespace, name, resolved.Version),
-		SHA256:         resolved.DigestSHA256,
-		PackageType:    resolved.PackageType,
-		CompatibleWith: compatibleWithPlatforms(resolved.AgentCompatibility),
-	})
 }
 
 func (h *Handler) DeprecateVersion(w http.ResponseWriter, r *http.Request) {

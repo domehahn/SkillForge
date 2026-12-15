@@ -251,7 +251,10 @@ func (r *Repository) migrate() error {
 	}); err != nil {
 		return err
 	}
-	return dbmigrate.Run(r.db, "meta_016_server_verified_trust", migrateServerVerifiedTrust)
+	if err := dbmigrate.Run(r.db, "meta_016_server_verified_trust", migrateServerVerifiedTrust); err != nil {
+		return err
+	}
+	return dbmigrate.Run(r.db, "meta_017_evidence_refs", r.migrateEvidenceRefs)
 }
 
 func (r *Repository) applyInitialSchema(tx *sql.Tx) error {
@@ -668,7 +671,7 @@ func (r *Repository) CreateVersion(ctx context.Context, version *SkillVersion) e
 		return err
 	}
 	if version.Trust != nil && version.Trust.SignerKeyID != "" {
-		if err := upsertCreationTrust(ctx, tx, "skill", version.Namespace, version.Name, version.Version, version.Trust); err != nil {
+		if err := upsertCreationTrust(ctx, tx, "skill", version.Namespace, version.Name, version.Version, version.DigestSHA256, version.CreatedBy, version.Trust); err != nil {
 			return err
 		}
 	}

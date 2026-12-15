@@ -44,6 +44,10 @@ type Envelope struct {
 	PayloadType string      `json:"payloadType"`
 	Payload     string      `json:"payload"`
 	Signatures  []Signature `json:"signatures"`
+
+	// Raw holds the exact bytes the envelope was parsed from. It is what the evidence
+	// store keeps and serves back byte for byte; it is never serialised.
+	Raw []byte `json:"-"`
 }
 
 // Key is a registered public key as seen by the verifier.
@@ -53,6 +57,9 @@ type Key struct {
 	Usage     string
 	Status    string
 	NotAfter  *time.Time
+	// OverlapUntil lets a key that was retired by rotation keep verifying new
+	// submissions until this instant (rollover window).
+	OverlapUntil *time.Time
 }
 
 // KeyID returns the canonical identifier of an Ed25519 public key, identical to skil's.
@@ -83,7 +90,11 @@ func (k Key) usable(usage string, now time.Time) error {
 	if k.Usage != usage {
 		return fmt.Errorf("key %s is registered for %q, not %q", k.KeyID, k.Usage, usage)
 	}
-	if k.Status != KeyStatusActive {
+	switch {
+	case k.Status == KeyStatusActive:
+	case k.Status == KeyStatusRetired && k.OverlapUntil != nil && now.Before(*k.OverlapUntil):
+		// rotation overlap window: the retired key is still accepted for new submissions
+	default:
 		return fmt.Errorf("key %s is %s", k.KeyID, k.Status)
 	}
 	if k.NotAfter != nil && !now.Before(*k.NotAfter) {

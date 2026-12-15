@@ -332,6 +332,8 @@ type Promotion struct {
 	Channel   string    `json:"channel"`
 	Actor     string    `json:"actor"`
 	CreatedAt time.Time `json:"created_at"`
+	// EvidenceDigest is the evidence reference ("sha256:...") that justified the promotion.
+	EvidenceDigest string `json:"evidence_digest,omitempty"`
 }
 
 type NamespaceMember struct {

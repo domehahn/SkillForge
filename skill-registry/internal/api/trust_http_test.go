@@ -69,7 +69,7 @@ func newAuthServer(t *testing.T) *authServer {
 
 	ctx := context.Background()
 	users := authenticator.GetUserRepo()
-	for _, u := range []struct{ name, role string }{{"admin", "admin"}, {"pub", "user"}, {"prom", "user"}, {"own", "user"}, {"maint", "user"}, {"eve", "user"}} {
+	for _, u := range []struct{ name, role string }{{"admin", "admin"}, {"pub", "user"}, {"prom", "user"}, {"own", "user"}, {"maint", "user"}, {"eve", "user"}, {"cons", "user"}, {"cons2", "user"}} {
 		user, err := users.CreateUserWithOptions(ctx, auth.UserCreateOptions{Username: u.name, Email: u.name + "@example.com", Password: "Password123!", Role: u.role, EmailVerified: true})
 		if err != nil {
 			t.Fatal(err)
@@ -87,10 +87,14 @@ func newAuthServer(t *testing.T) *authServer {
 		}
 		a.tokens[u.name] = tok.Token
 	}
-	for user, role := range map[string]string{"pub": "publisher", "prom": "promoter", "own": "owner", "maint": "maintainer"} {
+	for user, role := range map[string]string{"pub": "publisher", "prom": "promoter", "own": "owner", "maint": "maintainer", "cons": "consumer"} {
 		if err := repo.UpsertNamespaceMember(ctx, &metadata.NamespaceMember{Namespace: "acme", Username: user, Role: role}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// cons2 is a consumer of a different tenant only.
+	if err := repo.UpsertNamespaceMember(ctx, &metadata.NamespaceMember{Namespace: "beta", Username: "cons2", Role: "consumer"}); err != nil {
+		t.Fatal(err)
 	}
 	return a
 }

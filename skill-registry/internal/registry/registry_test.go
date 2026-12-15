@@ -133,20 +133,22 @@ func TestDistTagsAndDownloadCount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tags["latest"] != "1.0.0" || tags["stable"] != "1.0.0" {
+	// "latest" is only a hint: publishing never moves a dist-tag, promotion does.
+	if _, ok := tags["latest"]; ok || tags["stable"] != "1.0.0" {
 		t.Fatalf("unexpected tags: %#v", tags)
 	}
 	if _, _, err := reg.Download(ctx, "test", "hello-skill", "stable"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := reg.Download(ctx, "test", "hello-skill", "latest"); err != nil {
-		t.Fatal(err)
+	// "latest" is not a tag any more (hint only), so it cannot be downloaded as a floating reference.
+	if _, _, err := reg.Download(ctx, "test", "hello-skill", "latest"); err == nil {
+		t.Fatal("latest must not resolve to a download without a promoted tag")
 	}
 	skill, versions, err := reg.GetSkill(ctx, "test", "hello-skill")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if skill.Downloads != 2 || versions[0].Downloads != 2 {
+	if skill.Downloads != 1 || versions[0].Downloads != 1 {
 		t.Fatalf("unexpected download counts: skill=%d version=%d", skill.Downloads, versions[0].Downloads)
 	}
 }

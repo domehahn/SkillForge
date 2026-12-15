@@ -156,7 +156,7 @@ func TestHA_MultiReplicaConsistency(t *testing.T) {
 	pubResp.Body.Close()
 
 	// Step 2: Resolve through Replica B
-	resolveReq, _ := http.NewRequest("GET", serverB.URL+"/api/v1/skills/ha-ns/ha-skill/resolve?constraint=^1.0.0", nil)
+	resolveReq, _ := http.NewRequest("GET", serverB.URL+"/api/v1/skills/ha-ns/ha-skill/versions/1.0.0", nil)
 	resolveReq.Header.Set("Authorization", "Bearer "+token.Token)
 	resolveResp, err := serverB.Client().Do(resolveReq)
 	if err != nil {
@@ -167,7 +167,7 @@ func TestHA_MultiReplicaConsistency(t *testing.T) {
 	}
 	var resolveDTO struct {
 		Version string `json:"version"`
-		SHA256  string `json:"sha256"`
+		SHA256  string `json:"digest_sha256"`
 	}
 	_ = json.NewDecoder(resolveResp.Body).Decode(&resolveDTO)
 	resolveResp.Body.Close()

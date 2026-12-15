@@ -25,6 +25,16 @@ var (
 	ErrIntegrity = errors.New("INTEGRITY_FAILURE")
 	// ErrSelfPromotion is returned when the identity that published a version tries to promote it.
 	ErrSelfPromotion = errors.New("SELF_PROMOTION_FORBIDDEN")
+	// ErrEvidenceReplay is returned when an envelope that was already accepted (and later superseded or revoked) is submitted again.
+	ErrEvidenceReplay = errors.New("EVIDENCE_REPLAY")
+	// ErrNotEligible is returned when a version lacks a verified signature or an accepted evidence reference.
+	ErrNotEligible = errors.New("VERSION_NOT_ELIGIBLE")
+	// ErrNoEligibleVersion is returned when a policy resolution finds no version that is verified with an accepted evidence reference.
+	ErrNoEligibleVersion = errors.New("NO_ELIGIBLE_VERSION")
+	// ErrEvidenceGone is returned when an evidence reference is revoked or superseded.
+	ErrEvidenceGone = errors.New("EVIDENCE_GONE")
+	// ErrEvidenceNotFound is returned for an unknown version or evidence digest.
+	ErrEvidenceNotFound = errors.New("EVIDENCE_NOT_FOUND")
 )
 
 // ParseEnvelope strictly decodes a DSSE envelope.
@@ -41,6 +51,7 @@ func ParseEnvelope(raw []byte) (*trust.Envelope, error) {
 	if dec.More() {
 		return nil, errors.New("envelope has trailing data")
 	}
+	env.Raw = append([]byte(nil), raw...)
 	return &env, nil
 }
 
@@ -55,7 +66,7 @@ func (r *Registry) loadKeys(ctx context.Context, namespace string) ([]trust.Key,
 		if err != nil {
 			continue // corrupt row can never verify anything
 		}
-		keys = append(keys, trust.Key{KeyID: k.KeyID, PublicKey: pub, Usage: k.Usage, Status: k.Status, NotAfter: k.NotAfter})
+		keys = append(keys, trust.Key{KeyID: k.KeyID, PublicKey: pub, Usage: k.Usage, Status: k.Status, NotAfter: k.NotAfter, OverlapUntil: k.OverlapUntil})
 	}
 	return keys, nil
 }
@@ -84,13 +95,27 @@ func (r *Registry) verifyPublishProvenance(ctx context.Context, namespace, name,
 	return res, nil
 }
 
-func versionTrustFrom(res *trust.ProvenanceResult, at time.Time) *metadata.VersionTrust {
+// envelopeBytes returns the exact bytes an envelope was parsed from (what the evidence store keeps).
+// Envelopes built in code have no raw form; their canonical JSON is stored instead.
+func envelopeBytes(env *trust.Envelope) []byte {
+	if env == nil {
+		return nil
+	}
+	if len(env.Raw) > 0 {
+		return env.Raw
+	}
+	b, _ := json.Marshal(env)
+	return b
+}
+
+func versionTrustFrom(res *trust.ProvenanceResult, at time.Time, env *trust.Envelope) *metadata.VersionTrust {
 	if res == nil {
 		return nil
 	}
 	t := at.UTC()
 	return &metadata.VersionTrust{SignerKeyID: res.KeyID, SignatureVerifiedAt: &t,
-		SourceRepository: res.SourceRepository, SourceCommit: res.SourceCommit, Builder: res.Builder}
+		SourceRepository: res.SourceRepository, SourceCommit: res.SourceCommit, Builder: res.Builder,
+		ProvenanceRaw: envelopeBytes(env)}
 }
 
 // SubmitOutcome describes what verification of a submitted envelope changed.
@@ -99,6 +124,11 @@ type SubmitOutcome struct {
 	SignerKeyID     string `json:"signer_key_id"`
 	SignatureStatus string `json:"signature_status"`
 	ScanStatus      string `json:"scan_status"`
+	// EvidenceDigest is the immutable reference ("sha256:...") of the accepted envelope; fetch it
+	// with GET .../versions/{version}/evidence/{digest}.
+	EvidenceDigest string `json:"evidence_digest"`
+	// Idempotent is true when exactly these bytes were already accepted and nothing changed.
+	Idempotent bool `json:"idempotent,omitempty"`
 }
 
 // SubmitSignedEvidence verifies a DSSE envelope (provenance or security evidence)
@@ -123,12 +153,25 @@ func (r *Registry) SubmitSignedEvidence(ctx context.Context, kind, namespace, na
 		_ = r.repo.LogAudit(ctx, &metadata.AuditLog{Action: "attestation.rejected", Namespace: namespace, Name: name, Version: version, Actor: actor, Success: false, Message: err.Error()})
 		return nil, err
 	}
+	raw := envelopeBytes(env)
+	digest := metadata.EvidenceDigest(raw)
+	// An accepted reference can never be replaced or replayed: identical bytes that are still the
+	// current reference are an idempotent success; anything that was superseded or revoked stays so.
+	if existing, err := r.repo.GetEvidenceRef(ctx, kind, namespace, name, version, digest); err != nil {
+		return nil, err
+	} else if existing != nil {
+		if existing.Status == metadata.EvidenceAccepted {
+			return &SubmitOutcome{Type: existing.Type, SignerKeyID: existing.SignerKeyID, SignatureStatus: v.SignatureStatus,
+				ScanStatus: v.ScanStatus, EvidenceDigest: existing.Digest, Idempotent: true}, nil
+		}
+		return fail(fmt.Errorf("%w: this exact envelope was already accepted and is now %s (%s); submit new evidence", ErrEvidenceReplay, existing.Status, existing.StatusReason))
+	}
 	keys, err := r.loadKeys(ctx, namespace)
 	if err != nil {
 		return nil, err
 	}
 	now := r.now()
-	out := &SubmitOutcome{}
+	out := &SubmitOutcome{EvidenceDigest: digest}
 	att := &metadata.Attestation{ArtifactVersionID: v.ID, Digest: v.DigestSHA256, CreatedBy: actor, Verified: true,
 		Predicate: map[string]interface{}{"payloadType": env.PayloadType, "payload": env.Payload, "signatures": env.Signatures}}
 	switch env.PayloadType {
@@ -137,7 +180,7 @@ func (r *Registry) SubmitSignedEvidence(ctx context.Context, kind, namespace, na
 		if err != nil {
 			return fail(fmt.Errorf("%w: %v", ErrSignatureRejected, err))
 		}
-		if err := r.repo.ApplyProvenance(ctx, kind, namespace, name, version, res, now); err != nil {
+		if err := r.repo.ApplyProvenance(ctx, kind, namespace, name, version, res, now, raw, actor); err != nil {
 			return fail(err)
 		}
 		att.Type, att.SignerKeyID, out.Type, out.SignerKeyID = "provenance", res.KeyID, "provenance", res.KeyID
@@ -146,7 +189,7 @@ func (r *Registry) SubmitSignedEvidence(ctx context.Context, kind, namespace, na
 		if err != nil {
 			return fail(fmt.Errorf("%w: %v", ErrSignatureRejected, err))
 		}
-		if err := r.repo.ApplyScanEvidence(ctx, kind, namespace, name, version, res, now); err != nil {
+		if err := r.repo.ApplyScanEvidence(ctx, kind, namespace, name, version, res, now, raw, actor); err != nil {
 			return fail(err)
 		}
 		att.Type, att.SignerKeyID, out.Type, out.SignerKeyID = "scan", res.KeyID, "scan", res.KeyID
@@ -162,9 +205,10 @@ func (r *Registry) SubmitSignedEvidence(ctx context.Context, kind, namespace, na
 	}
 	out.SignatureStatus, out.ScanStatus = updated.SignatureStatus, updated.ScanStatus
 	_ = r.repo.LogAudit(ctx, &metadata.AuditLog{Action: "attestation.verified", Namespace: namespace, Name: name, Version: version, Actor: actor, Success: true,
-		Message: fmt.Sprintf("%s signer=%s signature=%s scan=%s", out.Type, out.SignerKeyID, out.SignatureStatus, out.ScanStatus)})
+		Message: fmt.Sprintf("%s signer=%s signature=%s scan=%s evidence=%s", out.Type, out.SignerKeyID, out.SignatureStatus, out.ScanStatus, out.EvidenceDigest)})
 	r.deliverWebhookEvent(ctx, namespace, "attestation.added", map[string]interface{}{
-		"type": out.Type, "kind": kind, "namespace": namespace, "name": name, "version": version, "actor": actor, "signer_key_id": out.SignerKeyID})
+		"type": out.Type, "kind": kind, "namespace": namespace, "name": name, "version": version, "actor": actor, "signer_key_id": out.SignerKeyID,
+		"evidence_digest": out.EvidenceDigest})
 	return out, nil
 }
 
@@ -210,7 +254,13 @@ func (r *Registry) RegisterTrustedKey(ctx context.Context, namespace, publicKey,
 	return k, nil
 }
 
-func (r *Registry) RotateTrustedKey(ctx context.Context, namespace, oldKeyID, newPublicKey string, notAfter *time.Time, description, actor string) (*metadata.TrustedKey, error) {
+// MaxKeyOverlap bounds the rotation overlap window.
+const MaxKeyOverlap = 30 * 24 * time.Hour
+
+func (r *Registry) RotateTrustedKey(ctx context.Context, namespace, oldKeyID, newPublicKey string, notAfter *time.Time, description, actor string, overlap time.Duration) (*metadata.TrustedKey, error) {
+	if overlap < 0 || overlap > MaxKeyOverlap {
+		return nil, fmt.Errorf("overlap must be between 0 and %s", MaxKeyOverlap)
+	}
 	old, err := r.repo.GetTrustedKey(ctx, namespace, oldKeyID)
 	if err != nil {
 		return nil, err
@@ -225,7 +275,7 @@ func (r *Registry) RotateTrustedKey(ctx context.Context, namespace, oldKeyID, ne
 	if k.KeyID == oldKeyID {
 		return nil, errors.New("replacement key must differ from the key it replaces")
 	}
-	if err := r.repo.RotateTrustedKey(ctx, namespace, oldKeyID, k, actor); err != nil {
+	if err := r.repo.RotateTrustedKey(ctx, namespace, oldKeyID, k, actor, overlap); err != nil {
 		return nil, err
 	}
 	_ = r.repo.LogAudit(ctx, &metadata.AuditLog{Action: "key.rotate", Namespace: namespace, Name: oldKeyID, Actor: actor, Success: true, Message: "replaced by " + k.KeyID})

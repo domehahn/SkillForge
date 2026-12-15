@@ -81,6 +81,16 @@ func writeTrustError(w http.ResponseWriter, err error, fallbackCode string) {
 		WriteError(w, http.StatusUnprocessableEntity, "SIGNATURE_REJECTED", err.Error())
 	case errors.Is(err, registry.ErrWithdrawn):
 		WriteError(w, http.StatusGone, "VERSION_WITHDRAWN", err.Error())
+	case errors.Is(err, registry.ErrEvidenceGone):
+		WriteError(w, http.StatusGone, "EVIDENCE_GONE", err.Error())
+	case errors.Is(err, registry.ErrEvidenceNotFound):
+		WriteError(w, http.StatusNotFound, "EVIDENCE_NOT_FOUND", err.Error())
+	case errors.Is(err, registry.ErrNotEligible):
+		WriteError(w, http.StatusConflict, "VERSION_NOT_ELIGIBLE", err.Error())
+	case errors.Is(err, registry.ErrNoEligibleVersion):
+		WriteError(w, http.StatusNotFound, "NO_ELIGIBLE_VERSION", err.Error())
+	case errors.Is(err, registry.ErrEvidenceReplay):
+		WriteError(w, http.StatusConflict, "EVIDENCE_REPLAY", err.Error())
 	case errors.Is(err, registry.ErrSelfPromotion):
 		WriteError(w, http.StatusForbidden, "SELF_PROMOTION_FORBIDDEN", err.Error())
 	case errors.Is(err, registry.ErrIntegrity):
@@ -151,6 +161,8 @@ type keyRequest struct {
 	Description  string     `json:"description"`
 	NotAfter     *time.Time `json:"not_after"`
 	Reason       string     `json:"reason"`
+	// OverlapHours keeps the retired key usable for new submissions for this long (0..720).
+	OverlapHours int `json:"overlap_hours"`
 }
 
 func (h *Handler) parseKeyRequest(w http.ResponseWriter, r *http.Request) (*keyRequest, bool) {
@@ -199,7 +211,7 @@ func (h *Handler) RotateTrustedKey(w http.ResponseWriter, r *http.Request) {
 	}
 	namespace := chi.URLParam(r, "namespace")
 	actor := auth.ActorFromContext(r.Context())
-	key, err := h.registry.RotateTrustedKey(r.Context(), namespace, req.KeyID, req.NewPublicKey, req.NotAfter, req.Description, actor)
+	key, err := h.registry.RotateTrustedKey(r.Context(), namespace, req.KeyID, req.NewPublicKey, req.NotAfter, req.Description, actor, time.Duration(req.OverlapHours)*time.Hour)
 	if err != nil {
 		writeTrustError(w, err, "KEY_ROTATION_FAILED")
 		return
