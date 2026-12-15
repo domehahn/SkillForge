@@ -508,3 +508,66 @@ func TestKeyRotationOverlapWindow(t *testing.T) {
 	// Only administrators rotate.
 	a.expect(http.StatusForbidden, "own", "POST", "/api/v1/namespaces/acme/keys/rotate", toJSON(map[string]interface{}{"key_id": third.KeyID, "new_public_key": trusttest.NewSigner().PubB64}), nil)
 }
+
+// Every condition of the consumption policy is enforced on its own (each is broken in isolation through the database,
+// the way a corrupted or tampered store would look, while everything else stays valid).
+func TestEligibility_EachConditionIsEnforcedIndependently(t *testing.T) {
+	f := newEvidenceFixture(t)
+	a := f.a
+	ac := f.attest(t, "elig-skill", f.publish(t, "elig-skill", "1.0.0", true), time.Hour)
+	db := a.repo.GetDB()
+	where := `kind='skill' AND namespace='acme' AND name='elig-skill' AND version='1.0.0'`
+	resolveOK := func() bool {
+		code, _ := a.do("cons", "GET", "/api/v1/skills/acme/elig-skill/resolve", nil, nil)
+		return code == http.StatusOK
+	}
+	if !resolveOK() {
+		t.Fatal("baseline must resolve")
+	}
+	exec := func(q string, args ...interface{}) {
+		t.Helper()
+		if _, err := db.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		name, breakSQL, fixSQL string
+	}{
+		{"scan not passed", `UPDATE artifact_versions SET scan_status='pending' WHERE ` + where, `UPDATE artifact_versions SET scan_status='passed' WHERE ` + where},
+		{"no evidence reference", `UPDATE version_trust SET scan_evidence_ref='' WHERE ` + where, `UPDATE version_trust SET scan_evidence_ref='` + ac.evRef + `' WHERE ` + where},
+		{"evidence expired", `UPDATE version_trust SET scan_expires_at='2020-01-01 00:00:00' WHERE ` + where, `UPDATE version_trust SET scan_expires_at='2099-01-01 00:00:00' WHERE ` + where},
+		{"reference revoked", `UPDATE evidence_refs SET status='revoked' WHERE digest='` + ac.evRef + `'`, ``},
+	} {
+		exec(c.breakSQL)
+		if resolveOK() {
+			t.Errorf("%s: the version must not resolve", c.name)
+		}
+		if c.fixSQL == "" {
+			continue
+		}
+		exec(c.fixSQL)
+		if !resolveOK() {
+			t.Fatalf("%s: restoring must make the version resolvable again", c.name)
+		}
+	}
+	// reference revoked in isolation: retrieval is refused (410) although the version itself still looks verified and passed.
+	if code, _ := a.do("cons", "GET", evPath("elig-skill", "1.0.0", ac.evRef), nil, nil); code != http.StatusGone {
+		t.Errorf("revoked reference: want 410, got %d", code)
+	}
+}
+
+// Evidence is bound to the package digest of its version: if the version's digest no longer matches, retrieval and resolution refuse.
+func TestEvidence_BoundToThePackageDigest(t *testing.T) {
+	f := newEvidenceFixture(t)
+	a := f.a
+	ac := f.attest(t, "bind-skill", f.publish(t, "bind-skill", "1.0.0", true), time.Hour)
+	if _, err := a.repo.GetDB().Exec(`UPDATE artifact_versions SET digest_sha256 = ? WHERE name = 'bind-skill'`, strings.Repeat("a", 64)); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := a.do("cons", "GET", evPath("bind-skill", "1.0.0", ac.evRef), nil, nil); code != http.StatusGone {
+		t.Errorf("evidence of another package must be refused with 410, got %d", code)
+	}
+	if code, _ := a.do("cons", "GET", "/api/v1/skills/acme/bind-skill/resolve", nil, nil); code == http.StatusOK {
+		t.Error("a version whose evidence is bound to another digest must not resolve")
+	}
+}
