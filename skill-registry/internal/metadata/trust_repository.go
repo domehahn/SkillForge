@@ -336,10 +336,10 @@ func transitionKeyTx(ctx context.Context, tx *sql.Tx, namespace, keyID, to, reas
 	return impact, nil
 }
 
-// RotateTrustedKey registers the replacement and retires the old key atomically. A positive
-// overlap keeps the retired key usable for NEW submissions until now+overlap (never past its own
+// RotateTrustedKey registers the replacement and retires the old key atomically. A non-nil
+// overlapUntil keeps the retired key usable for NEW submissions until then (never past its own
 // not_after); verifications that already happened are unaffected either way.
-func (r *Repository) RotateTrustedKey(ctx context.Context, namespace, oldKeyID string, replacement *TrustedKey, actor string, overlap time.Duration) error {
+func (r *Repository) RotateTrustedKey(ctx context.Context, namespace, oldKeyID string, replacement *TrustedKey, actor string, overlapUntil *time.Time) error {
 	return retryBusy(func() error {
 		tx, err := r.db.BeginTx(ctx, nil)
 		if err != nil {
@@ -352,8 +352,8 @@ func (r *Repository) RotateTrustedKey(ctx context.Context, namespace, oldKeyID s
 		if _, err := transitionKeyTx(ctx, tx, namespace, oldKeyID, trust.KeyStatusRetired, "rotated", actor, replacement.KeyID); err != nil {
 			return err
 		}
-		if overlap > 0 {
-			until := time.Now().UTC().Add(overlap)
+		if overlapUntil != nil {
+			until := overlapUntil.UTC()
 			var notAfter sql.NullTime
 			if err := tx.QueryRowContext(ctx, `SELECT not_after FROM trusted_keys WHERE namespace = ? AND key_id = ?`, namespace, oldKeyID).Scan(&notAfter); err != nil {
 				return err

@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -490,6 +491,7 @@ func TestValidate_TrustedProxiesRejectsInvalidCIDR(t *testing.T) {
 
 func TestValidate_TrustedProxiesAcceptsValidCIDR(t *testing.T) {
 	cfg := DefaultConfig()
+	cfg.Auth.Enabled = true
 	cfg.Security.TrustedProxies = []string{"10.0.0.0/8", "127.0.0.1/32"}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("expected valid CIDRs to pass validation, got %v", err)
@@ -508,5 +510,52 @@ func TestApplyEnvOverrides_TrustedProxies(t *testing.T) {
 		if cfg.Security.TrustedProxies[i] != v {
 			t.Fatalf("expected %v, got %v", want, cfg.Security.TrustedProxies)
 		}
+	}
+}
+
+func TestValidate_AuthenticationIsMandatoryUnlessExplicitLoopbackDev(t *testing.T) {
+	cfg := DefaultConfig()
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("the default (auth disabled) configuration must not start")
+	}
+	cfg.Auth.Enabled = true
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("auth enabled: %v", err)
+	}
+
+	for _, addr := range []string{":8080", "0.0.0.0:8080", "10.0.0.5:8080", "[::]:8080", "example.com:8080"} {
+		c := DefaultConfig()
+		c.Server.Addr = addr
+		c.Auth.InsecureLoopbackDev = true
+		if err := c.Validate(); err == nil {
+			t.Errorf("insecure dev mode must refuse non-loopback address %q", addr)
+		}
+	}
+	for _, addr := range []string{"127.0.0.1:8080", "[::1]:8080", "localhost:8080"} {
+		c := DefaultConfig()
+		c.Server.Addr = addr
+		c.Auth.InsecureLoopbackDev = true
+		if err := c.Validate(); err != nil {
+			t.Errorf("explicit loopback dev mode on %q: %v", addr, err)
+		}
+	}
+	c := DefaultConfig()
+	c.Server.Addr = "127.0.0.1:8080"
+	c.Auth.InsecureLoopbackDev = true
+	c.Production.Mode = true
+	if err := c.Validate(); err == nil {
+		t.Error("insecure dev mode must be refused in production mode")
+	}
+	c = DefaultConfig()
+	c.Auth.Enabled = true
+	c.Auth.InsecureLoopbackDev = true
+	found := false
+	for _, issue := range c.ProductionIssues() {
+		if strings.Contains(issue, "insecure_loopback_dev") {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("production readiness must flag insecure_loopback_dev")
 	}
 }

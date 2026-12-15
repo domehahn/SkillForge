@@ -467,3 +467,44 @@ func TestResolve_YankedAndDeprecatedHandling(t *testing.T) {
 		t.Fatalf("all yanked: nothing resolves, got %q", v)
 	}
 }
+
+func TestKeyRotationOverlapWindow(t *testing.T) {
+	f := newEvidenceFixture(t)
+	a := f.a
+	old := f.attest(t, "rot-skill", f.publish(t, "rot-skill", "1.0.0", true), time.Hour)
+
+	next := trusttest.NewSigner()
+	a.expect(http.StatusBadRequest, "admin", "POST", "/api/v1/namespaces/acme/keys/rotate",
+		toJSON(map[string]interface{}{"key_id": f.ev.KeyID, "new_public_key": next.PubB64, "overlap_hours": 24 * 365}), nil)
+	a.expect(http.StatusCreated, "admin", "POST", "/api/v1/namespaces/acme/keys/rotate",
+		toJSON(map[string]interface{}{"key_id": f.ev.KeyID, "new_public_key": next.PubB64, "overlap_hours": 24}), nil)
+
+	submit := func(name string, ac accepted, s *trusttest.Signer, wantCode int) {
+		t.Helper()
+		raw := trusttest.JSON(s.Evidence(trusttest.PassingEvidence(ac.digest, name, ac.version, a.clock.Add(-time.Hour))))
+		a.expect(wantCode, "pub", "PUT", "/api/v1/artifacts/skill/acme/"+name+"/versions/"+ac.version+"/attestations", raw, nil)
+	}
+	// Inside the window the retired key still verifies NEW submissions, and so does its replacement.
+	submit("rot-skill", f.publish(t, "rot-skill", "1.1.0", true), f.ev, http.StatusOK)
+	submit("rot-skill", f.publish(t, "rot-skill", "1.2.0", true), next, http.StatusOK)
+	// Evidence verified before the rotation stays valid and retrievable (retired is not revoked).
+	a.expect(http.StatusOK, "cons", "GET", evPath("rot-skill", "1.0.0", old.evRef), nil, nil)
+
+	// After the window the retired key verifies nothing new.
+	a.clock = a.clock.Add(25 * time.Hour)
+	ac := f.publish(t, "rot-skill", "1.3.0", true)
+	submit("rot-skill", ac, f.ev, http.StatusUnprocessableEntity)
+	submit("rot-skill", ac, next, http.StatusOK)
+
+	// Rotation without overlap closes the old key immediately.
+	third := trusttest.NewSigner()
+	a.expect(http.StatusCreated, "admin", "POST", "/api/v1/namespaces/acme/keys/rotate",
+		toJSON(map[string]interface{}{"key_id": next.KeyID, "new_public_key": third.PubB64}), nil)
+	submit("rot-skill", f.publish(t, "rot-skill", "1.4.0", true), next, http.StatusUnprocessableEntity)
+	submit("rot-skill", f.publish(t, "rot-skill", "1.5.0", true), third, http.StatusOK)
+	// A retired key can still be revoked afterwards, which propagates to what it vouched for.
+	a.expect(http.StatusOK, "admin", "POST", "/api/v1/namespaces/acme/keys/revoke", toJSON(map[string]string{"key_id": f.ev.KeyID, "reason": "retired key leaked"}), nil)
+	a.expect(http.StatusGone, "cons", "GET", evPath("rot-skill", "1.0.0", old.evRef), nil, nil)
+	// Only administrators rotate.
+	a.expect(http.StatusForbidden, "own", "POST", "/api/v1/namespaces/acme/keys/rotate", toJSON(map[string]interface{}{"key_id": third.KeyID, "new_public_key": trusttest.NewSigner().PubB64}), nil)
+}

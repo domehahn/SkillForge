@@ -222,9 +222,27 @@ function CopyButton({ text, label = 'Copy', mini = false }) {
 
 function StatusBadge({ status }) {
   if (!status || status === 'valid') return <span className="badge badge-valid">valid</span>
-  if (status === 'signed') return <span className="badge badge-signed">signed</span>
   if (status === 'pending') return <span className="badge badge-pending">pending</span>
   return <span className="badge badge-unsigned">{status}</span>
+}
+
+// Trust statuses are derived by the server from signed provenance/evidence it verified itself. The UI only
+// displays them; there is no client path that sets or edits a signature or scan status.
+function TrustBadges({ version }) {
+  const sig = version.signature_status || 'unsigned'
+  const scan = version.scan_status || 'pending'
+  const ref = version.trust?.scan_evidence_ref
+  return (
+    <>
+      {sig === 'verified' && <span className="badge badge-signed" title="Signature verified by the server against a registered key">✓ verified</span>}
+      {sig === 'unsigned' && <span className="badge badge-unsigned" title="No verified signature">unsigned</span>}
+      {sig === 'rejected' && <span className="badge badge-unsigned" title="Signature rejected (signer revoked)">signature rejected</span>}
+      {scan === 'passed' && <span className="badge badge-scan-clean" title={ref ? `Scan passed on signed evidence ${ref}` : 'Scan passed'}>✓ scan passed</span>}
+      {scan === 'failed' && <span className="badge badge-scan-vuln" title="Signed evidence reports a failed scan">⚠ scan failed</span>}
+      {scan === 'rejected' && <span className="badge badge-scan-vuln" title="Scan evidence rejected (signer revoked)">scan rejected</span>}
+      {scan === 'pending' && <span className="badge badge-pending" title="No accepted scan evidence yet">scan pending</span>}
+    </>
+  )
 }
 
 function fmtBytes(bytes) {
@@ -550,8 +568,8 @@ export default function ArtifactDetailPage() {
 
   const doSetLatest = async (version) => {
     const ok = await confirm(
-      `Set ${version} as the "latest" tag? This is what users get when installing without specifying a version.`,
-      { confirmLabel: 'Set as latest' }
+      `Promote ${version} to the "latest" tag? Requires the promoter role; the server refuses versions without a verified signature and an accepted evidence reference.`,
+      { confirmLabel: 'Promote as latest' }
     )
     if (!ok) return
     try {
@@ -1452,13 +1470,9 @@ export default function ArtifactDetailPage() {
                             <td>
                               <div className="version-badges">
                                 <StatusBadge status={v.validation_status} />
-                                {v.scan_status === 'clean' && <span className="badge badge-scan-clean" title="Vulnerability scan: clean">✓ scan</span>}
-                                {v.scan_status === 'vulnerable' && <span className="badge badge-scan-vuln" title="Vulnerability scan: issues found">⚠ vuln</span>}
+                                <TrustBadges version={v} />
                                 {v.yanked && <span className="badge badge-unsigned">yanked</span>}
                                 {v.deprecated && <span className="badge badge-pending">deprecated</span>}
-                                {v.signature_status && v.signature_status !== 'unsigned' && (
-                                  <StatusBadge status={v.signature_status} />
-                                )}
                               </div>
                             </td>
                             <td className="version-date">{timeAgo(v.created_at)}</td>
@@ -1933,13 +1947,20 @@ export default function ArtifactDetailPage() {
                 <h3 className="security-title">Security scan</h3>
                 <span className="security-sub">Results for latest version ({data?.artifact?.latest_version || 'unknown'})</span>
               </div>
+              {latest && (
+                <div className="security-clean-sub" data-testid="server-trust-status">
+                  Server-derived status of {latest.version}: signature <strong>{latest.signature_status || 'unsigned'}</strong>, scan{' '}
+                  <strong>{latest.scan_status || 'pending'}</strong>
+                  {latest.trust?.scan_evidence_ref ? <> (evidence <code>{latest.trust.scan_evidence_ref}</code>)</> : ' (no accepted evidence)'}.
+                  "latest" is only a hint: consumers resolve by explicit version or by the verified-evidence policy.
+                </div>
+              )}
               {scanResults === null ? (
                 <div className="loading-state">Loading scan results…</div>
               ) : scanResults.length === 0 ? (
                 <div className="security-clean">
-                  <div className="security-clean-icon">✓</div>
-                  <div className="security-clean-msg">No vulnerabilities found</div>
-                  <div className="security-clean-sub">This version passed the security scan.</div>
+                  <div className="security-clean-msg">No informational findings recorded</div>
+                  <div className="security-clean-sub">This list is informational only. Whether a version passed is the server-derived scan status above.</div>
                 </div>
               ) : (
                 <>

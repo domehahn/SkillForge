@@ -111,6 +111,55 @@ components:
               sig:
                 type: string
 
+    EvidenceRef:
+      type: object
+      description: Immutable, content-addressed reference to a signed envelope the server verified and accepted.
+      properties:
+        seq: { type: integer, description: Monotonic acceptance order }
+        kind: { type: string }
+        namespace: { type: string }
+        name: { type: string }
+        version: { type: string }
+        type: { type: string, enum: [scan, provenance] }
+        digest: { type: string, description: "sha256: + hex sha256 of the exact envelope bytes" }
+        payload_type: { type: string }
+        subject_digest: { type: string, description: Package digest (hex) the evidence is bound to }
+        signer_key_id: { type: string }
+        status: { type: string, enum: [accepted, superseded, revoked] }
+        status_reason: { type: string }
+        accepted_at: { type: string, format: date-time, description: Server clock, never earlier than a previous acceptance }
+        accepted_by: { type: string }
+
+    EvidenceListing:
+      type: object
+      properties:
+        current:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/EvidenceRef"
+        references:
+          type: array
+          description: Only with forensic=true
+          items:
+            $ref: "#/components/schemas/EvidenceRef"
+
+    PolicyResolution:
+      type: object
+      properties:
+        namespace: { type: string }
+        name: { type: string }
+        version: { type: string }
+        kind: { type: string }
+        download_url: { type: string }
+        sha256: { type: string }
+        package_type: { type: string }
+        signature_status: { type: string, enum: [verified] }
+        scan_status: { type: string, enum: [passed] }
+        evidence_digest: { type: string }
+        evidence_url: { type: string }
+        signer_key_id: { type: string }
+        policy: { type: string, enum: [verified-evidence] }
+
     TrustedKey:
       type: object
       properties:
@@ -139,6 +188,10 @@ components:
           type: string
         replaced_by:
           type: string
+        overlap_until:
+          type: string
+          format: date-time
+          description: A key retired by rotation still verifies NEW submissions until this instant
 
     Error:
       type: object
@@ -287,7 +340,7 @@ components:
           type: string
         role:
           type: string
-          enum: [owner, maintainer, publisher, promoter, reader]
+          enum: [owner, maintainer, publisher, promoter, reader, consumer]
         created_at:
           type: string
           format: date-time
@@ -980,7 +1033,9 @@ paths:
         Promote a version to a release channel (e.g. `stable`, `beta`). Requires the `promoter`
         role (or an administrator); publishing roles do not imply it and the identity that published
         the version is refused (`403 SELF_PROMOTION_FORBIDDEN`). The version must have
-        `signature_status = verified` and a `passed`, unexpired scan.
+        `signature_status = verified`, a `passed`, unexpired scan and an accepted evidence reference.
+        The promotion record and the tag store that reference's `evidence_digest`, and the promotion is
+        audited (`artifact.promote`). Publishing never moves a tag: `latest` is only a hint.
       operationId: promoteArtifact
       security:
         - bearerAuth: [write]
@@ -1006,6 +1061,128 @@ paths:
           description: Promoted
         "400":
           description: Invalid request
+
+  /artifacts/{kind}/{namespace}/{name}/versions/{version}/evidence:
+    get:
+      tags: [Artifacts]
+      summary: List the evidence references of a version
+      description: |
+        Consumer-facing index of the immutable evidence references a version points at (`current.scan`,
+        `current.provenance`). Requires an authenticated token with the `read` scope AND a namespace role
+        that satisfies `consumer` (the dedicated `consumer` role, any of reader/publisher/maintainer/owner,
+        or promoter) or an administrator. An unclaimed namespace has no consumers. Yanked, rejected and
+        revoked versions answer `410`. Administrators may pass `forensic=true` (audited) to see every
+        reference including superseded and revoked ones.
+      operationId: listEvidence
+      security:
+        - bearerAuth: [read]
+      parameters:
+        - $ref: "#/components/parameters/kind"
+        - $ref: "#/components/parameters/namespace"
+        - $ref: "#/components/parameters/name"
+        - $ref: "#/components/parameters/version"
+        - name: forensic
+          in: query
+          schema: { type: boolean }
+      responses:
+        "200":
+          description: Evidence listing
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EvidenceListing"
+        "401": { description: Authentication required }
+        "403": { description: No consumer role in this namespace, or forensic requested by a non-administrator }
+        "404": { description: Unknown version }
+        "410": { description: Version is yanked, rejected or its signer was revoked }
+
+  /artifacts/{kind}/{namespace}/{name}/versions/{version}/evidence/{digest}:
+    get:
+      tags: [Artifacts]
+      summary: Fetch an evidence envelope by digest
+      description: |
+        Returns EXACTLY the stored signed DSSE envelope bytes (not a re-serialisation), content-addressed by
+        `digest` = `sha256:` + hex sha256 of those bytes. The server recomputes the digest on every read and
+        answers `500 INTEGRITY_FAILURE` if the stored bytes ever differ. The digest is also returned in
+        `X-Evidence-Digest`. An accepted reference is immutable: new evidence for a version creates a NEW
+        reference and moves the version's pointer; the old one is then `superseded` and answers `410`.
+
+        Authorisation as for the listing (authenticated, `consumer` role per namespace). `410` for yanked
+        or rejected versions, revoked signer keys, revoked or superseded references; `404` for an unknown
+        digest or a digest that belongs to another version. `forensic=true` (administrators, audited) skips
+        the state checks but never the integrity check. Consumers must still verify the DSSE signature
+        against trusted evidence keys locally.
+      operationId: getEvidence
+      security:
+        - bearerAuth: [read]
+      parameters:
+        - $ref: "#/components/parameters/kind"
+        - $ref: "#/components/parameters/namespace"
+        - $ref: "#/components/parameters/name"
+        - $ref: "#/components/parameters/version"
+        - name: digest
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^sha256:[0-9a-f]{64}$"
+        - name: forensic
+          in: query
+          schema: { type: boolean }
+      responses:
+        "200":
+          description: The stored DSSE envelope, byte for byte
+          headers:
+            X-Evidence-Digest: { schema: { type: string } }
+            X-Evidence-Type: { schema: { type: string, enum: [scan, provenance] } }
+            X-Evidence-Signer-Key: { schema: { type: string } }
+            X-Evidence-State: { schema: { type: string, enum: [accepted, superseded, revoked] } }
+          content:
+            application/vnd.dsse.envelope.v1+json:
+              schema:
+                $ref: "#/components/schemas/DSSEEnvelope"
+        "401": { description: Authentication required }
+        "403": { description: No consumer role in this namespace }
+        "404": { description: Unknown version or digest }
+        "410": { description: Version withdrawn, evidence revoked or superseded }
+        "500": { description: INTEGRITY_FAILURE, stored bytes do not match the digest }
+
+  /artifacts/{kind}/{namespace}/{name}/resolve:
+    get:
+      tags: [Artifacts]
+      summary: Resolve a reference by policy
+      description: |
+        The only supported resolution policy is `verified-evidence`: only versions with
+        `signature_status = verified`, a `passed` unexpired scan, an accepted evidence reference bound to the
+        package digest and not yanked are considered. `latest`, `*` (and an empty reference) are hints, not
+        pointers: the highest eligible version wins. `^x.y.z`/`~x.y.z` select the highest eligible version in
+        range. An exact version must itself be eligible (`409 VERSION_NOT_ELIGIBLE`, never silently a
+        different version). Any other name is a floating tag whose target must be eligible. No eligible
+        match is `404 NO_ELIGIBLE_VERSION`.
+      operationId: resolveArtifact
+      security:
+        - bearerAuth: []
+        - {}
+      parameters:
+        - $ref: "#/components/parameters/kind"
+        - $ref: "#/components/parameters/namespace"
+        - $ref: "#/components/parameters/name"
+        - name: constraint
+          in: query
+          schema: { type: string }
+        - name: policy
+          in: query
+          schema: { type: string, enum: [verified-evidence] }
+      responses:
+        "200":
+          description: Resolved version with the evidence it was chosen on
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PolicyResolution"
+        "400": { description: Unknown policy }
+        "404": { description: No eligible version }
+        "409": { description: Explicit version or tag target is not eligible }
 
   # ── Skills (v1 compat) ────────────────────────────────────────────────────
 
@@ -1138,23 +1315,95 @@ paths:
                 type: string
                 format: binary
 
+  /skills/{namespace}/{name}/versions/{version}/evidence:
+    get:
+      tags: [Skills]
+      summary: List the evidence references of a skill version
+      description: Same as the artifact route with kind `skill`.
+      operationId: listSkillEvidence
+      security:
+        - bearerAuth: [read]
+      parameters:
+        - $ref: "#/components/parameters/namespace"
+        - $ref: "#/components/parameters/name"
+        - $ref: "#/components/parameters/version"
+        - name: forensic
+          in: query
+          schema: { type: boolean }
+      responses:
+        "200":
+          description: Evidence listing
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EvidenceListing"
+        "401": { description: Authentication required }
+        "403": { description: No consumer role in this namespace }
+        "410": { description: Version withdrawn }
+
+  /skills/{namespace}/{name}/versions/{version}/evidence/{digest}:
+    get:
+      tags: [Skills]
+      summary: Fetch a skill version's evidence envelope by digest
+      description: Same as the artifact route with kind `skill`; returns the exact stored envelope bytes.
+      operationId: getSkillEvidence
+      security:
+        - bearerAuth: [read]
+      parameters:
+        - $ref: "#/components/parameters/namespace"
+        - $ref: "#/components/parameters/name"
+        - $ref: "#/components/parameters/version"
+        - name: digest
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^sha256:[0-9a-f]{64}$"
+        - name: forensic
+          in: query
+          schema: { type: boolean }
+      responses:
+        "200":
+          description: The stored DSSE envelope, byte for byte
+          content:
+            application/vnd.dsse.envelope.v1+json:
+              schema:
+                $ref: "#/components/schemas/DSSEEnvelope"
+        "401": { description: Authentication required }
+        "403": { description: No consumer role in this namespace }
+        "404": { description: Unknown version or digest }
+        "410": { description: Version withdrawn, evidence revoked or superseded }
+        "500": { description: INTEGRITY_FAILURE }
+
   /skills/{namespace}/{name}/resolve:
     get:
       tags: [Skills]
-      summary: Resolve dependencies
-      description: Returns the fully resolved dependency graph for a skill.
+      summary: Resolve a skill reference by policy
+      description: |
+        Resolution by the `verified-evidence` policy (see the artifact route): only verified versions with an
+        accepted evidence reference are returned; `latest` is a hint. The answer names the evidence digest
+        and URL the consumer must fetch and verify. Deprecated versions are only a fallback; yanked ones
+        are never returned.
       operationId: resolveSkill
       parameters:
         - $ref: "#/components/parameters/namespace"
         - $ref: "#/components/parameters/name"
-        - name: version
+        - name: constraint
           in: query
-          schema:
-            type: string
-            default: latest
+          schema: { type: string }
+        - name: policy
+          in: query
+          schema: { type: string, enum: [verified-evidence] }
       responses:
         "200":
-          description: Resolved dependency graph
+          description: Resolved version with its evidence reference
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PolicyResolution"
+        "400": { description: Unknown policy }
+        "404": { description: No eligible version }
+        "409": { description: Explicit version or tag target is not eligible }
 
   /skills/{namespace}/{name}/dist-tags:
     get:
@@ -1559,6 +1808,11 @@ paths:
                   type: string
                 new_public_key:
                   type: string
+                overlap_hours:
+                  type: integer
+                  minimum: 0
+                  maximum: 720
+                  description: Keep the retired key usable for new submissions for this long (rollover window). Default 0.
       responses:
         "201":
           description: Rotated
@@ -1640,7 +1894,8 @@ paths:
                   type: string
                 role:
                   type: string
-                  enum: [owner, maintainer, publisher, promoter, reader]
+                  enum: [owner, maintainer, publisher, promoter, reader, consumer]
+                  description: "`consumer` is a least-privilege machine role that may only retrieve evidence"
       responses:
         "200":
           description: Member updated

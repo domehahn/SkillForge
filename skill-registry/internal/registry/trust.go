@@ -275,7 +275,12 @@ func (r *Registry) RotateTrustedKey(ctx context.Context, namespace, oldKeyID, ne
 	if k.KeyID == oldKeyID {
 		return nil, errors.New("replacement key must differ from the key it replaces")
 	}
-	if err := r.repo.RotateTrustedKey(ctx, namespace, oldKeyID, k, actor, overlap); err != nil {
+	var overlapUntil *time.Time
+	if overlap > 0 {
+		t := r.now().UTC().Add(overlap)
+		overlapUntil = &t
+	}
+	if err := r.repo.RotateTrustedKey(ctx, namespace, oldKeyID, k, actor, overlapUntil); err != nil {
 		return nil, err
 	}
 	_ = r.repo.LogAudit(ctx, &metadata.AuditLog{Action: "key.rotate", Namespace: namespace, Name: oldKeyID, Actor: actor, Success: true, Message: "replaced by " + k.KeyID})
