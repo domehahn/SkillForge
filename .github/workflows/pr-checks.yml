@@ -90,7 +90,7 @@ jobs:
     needs: validate
     if: always()
     steps:
-      - name: Comment PR summary
+      - name: Write PR summary
         if: github.event.action == 'opened'
         uses: actions/github-script@v9
         with:
@@ -110,13 +110,11 @@ jobs:
             - Follow the [conventional commit](https://www.conventionalcommits.org/) format
             - Add meaningful descriptions to your commits`;
 
-            if (github.event.pull_request.draft) {
+            if (context.payload.pull_request?.draft) {
               return;  // Skip comment for draft PRs
             }
 
-            github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-              body: body
-            });
+            // The workflow token is read-only (contents/metadata/packages):
+            // publish the checklist as the job summary instead of a PR
+            // comment, so no write permission is needed.
+            await core.summary.addRaw(body).write();
