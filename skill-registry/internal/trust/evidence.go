@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/skillforge/skill-registry/internal/treedigest"
 )
 
 const (
@@ -67,6 +69,9 @@ type securityEvidenceV1 struct {
 	IssuedAt        time.Time            `json:"issued_at"`
 	ExpiresAt       time.Time            `json:"expires_at,omitempty"`
 	EvidenceDigest  string               `json:"evidence_digest"`
+	// Signed but not part of evidence_digest (skil WP10): the skill declaration and the per-skill BOM.
+	Skill *skillDeclaration `json:"skill,omitempty"`
+	SBOM  *skillBOM         `json:"sbom,omitempty"`
 }
 
 // computeDigest reproduces skil's SecurityEvidenceV1.ComputeEvidenceDigest.
@@ -106,6 +111,15 @@ type EvidenceSubject struct {
 	DigestHex string // server-computed sha256, lowercase hex, no prefix
 	Name      string
 	Version   string
+	// Namespace is the namespace the version is published in; a signed skill declaration must name it.
+	Namespace string
+	// Tree is the tree the server read from the STORED archive (skillspec docs/tree-digest.md). When set, the evidence must carry
+	// subject.tree_digest equal to Tree.Digest, and a signed BOM must list exactly its files.
+	Tree *treedigest.Tree
+	// Policy is the supply-chain policy of the namespace (nil: no curated rules).
+	Policy *NamespacePolicy
+	// Provenance is what the server verified from the version's provenance (nil: the version is unsigned).
+	Provenance *ProvenanceFacts
 }
 
 // VerifyEvidence verifies skil security evidence v1 and derives the scan status
@@ -138,6 +152,9 @@ func VerifyEvidence(env *Envelope, keys []Key, subject EvidenceSubject, now time
 	}
 	if ev.Subject.Version != "" && subject.Version != "" && ev.Subject.Version != subject.Version {
 		return nil, fmt.Errorf("evidence subject version %q does not match %q", ev.Subject.Version, subject.Version)
+	}
+	if err := bindTreeAndDeclaration(&ev, subject); err != nil {
+		return nil, err
 	}
 	if ev.IssuedAt.IsZero() || ev.IssuedAt.After(now.Add(maxClockSkew)) {
 		return nil, errors.New("evidence issued_at is missing or in the future")

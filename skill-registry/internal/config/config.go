@@ -25,6 +25,30 @@ type Config struct {
 	Validation ValidationConfig `yaml:"validation"`
 	RateLimit  RateLimitConfig  `yaml:"rate_limit"`
 	Activation ActivationConfig `yaml:"activation"`
+	// SupplyChain holds the curated-namespace policies and the revocation relay (ADP-E06). Reviewed like code.
+	SupplyChain SupplyChainConfig `yaml:"supply_chain"`
+}
+
+// SupplyChainConfig configures the agentic artifact supply chain.
+type SupplyChainConfig struct {
+	// Namespaces maps a namespace to its policy. A curated namespace accepts only versions published with verified provenance from one of
+	// Sources and evidence carrying a signed declaration, license and BOM bound to the stored tree and the provenance.
+	Namespaces map[string]NamespaceSupplyChainConfig `yaml:"namespaces"`
+	// RevocationRelay relays every withdrawn version (yank, signer revocation, failed scan) to the admission gate.
+	RevocationRelay RevocationRelayConfig `yaml:"revocation_relay"`
+}
+
+// NamespaceSupplyChainConfig is the policy of one namespace.
+type NamespaceSupplyChainConfig struct {
+	Curated bool     `yaml:"curated"`
+	Sources []string `yaml:"sources"`
+}
+
+// RevocationRelayConfig names the skgate the registry relays revocations to. The token is read from the environment variable TokenEnv
+// (a skgate admin token used for this purpose only), never from the file.
+type RevocationRelayConfig struct {
+	SkgateURL string `yaml:"skgate_url"`
+	TokenEnv  string `yaml:"token_env"`
 }
 
 // TLSConfig holds TLS configuration
@@ -431,6 +455,9 @@ func (cfg *Config) Validate() error {
 	if cfg.Server.Addr == "" {
 		return fmt.Errorf("server.addr must not be empty")
 	}
+	if err := cfg.SupplyChain.validate(); err != nil {
+		return err
+	}
 	if err := cfg.validateAuthMode(); err != nil {
 		return err
 	}
@@ -614,4 +641,31 @@ func (cfg *Config) ResolveTokens() map[string][]string {
 		}
 	}
 	return tokens
+}
+
+func (sc *SupplyChainConfig) validate() error {
+	for ns, p := range sc.Namespaces {
+		if strings.TrimSpace(ns) == "" {
+			return fmt.Errorf("supply_chain.namespaces: empty namespace name")
+		}
+		if !p.Curated {
+			if len(p.Sources) > 0 {
+				return fmt.Errorf("supply_chain.namespaces.%s: sources are only meaningful for a curated namespace", ns)
+			}
+			continue
+		}
+		if len(p.Sources) == 0 {
+			return fmt.Errorf("supply_chain.namespaces.%s: a curated namespace needs at least one source repository", ns)
+		}
+		for _, src := range p.Sources {
+			if !strings.HasPrefix(src, "https://") || strings.ContainsAny(src, " \t\n*?") {
+				return fmt.Errorf("supply_chain.namespaces.%s: source %q must be an exact https repository URL", ns, src)
+			}
+		}
+	}
+	r := sc.RevocationRelay
+	if (r.SkgateURL == "") != (r.TokenEnv == "") {
+		return fmt.Errorf("supply_chain.revocation_relay: skgate_url and token_env must be set together")
+	}
+	return nil
 }

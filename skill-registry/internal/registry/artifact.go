@@ -77,6 +77,9 @@ func (r *Registry) PublishArtifactWithProvenance(ctx context.Context, kind, name
 	if err != nil {
 		return nil, err
 	}
+	if err := r.checkPublishPolicy(ctx, namespace, name, version, actor, provRes); err != nil {
+		return nil, err
+	}
 	digest, err := r.storage.StoreArtifact(kind, namespace, name, version, data)
 	if err != nil {
 		return nil, err

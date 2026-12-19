@@ -137,14 +137,14 @@ func TestEvidenceDrivesScanStatusAndTransitions(t *testing.T) {
 	}
 
 	// Rejected evidence never changes the status.
-	wrongSubject := trusttest.PassingEvidence(strings.Repeat("c", 64), "hello-skill", "1.0.0", clock.Add(-time.Hour))
-	expired := trusttest.PassingEvidence(d, "hello-skill", "1.0.0", clock.Add(-48*time.Hour))
+	wrongSubject := passingFor(reg, strings.Repeat("c", 64), "hello-skill", "1.0.0", clock.Add(-time.Hour))
+	expired := passingFor(reg, d, "hello-skill", "1.0.0", clock.Add(-48*time.Hour))
 	stranger := trusttest.NewSigner()
 	for name, env := range map[string]trust.Envelope{
 		"wrong subject":                    a.ev.Evidence(wrongSubject),
 		"expired":                          a.ev.Evidence(expired),
-		"wrong signer":                     stranger.Evidence(trusttest.PassingEvidence(d, "hello-skill", "1.0.0", clock.Add(-time.Hour))),
-		"provenance key used for evidence": a.prov.Evidence(trusttest.PassingEvidence(d, "hello-skill", "1.0.0", clock.Add(-time.Hour))),
+		"wrong signer":                     stranger.Evidence(passingFor(reg, d, "hello-skill", "1.0.0", clock.Add(-time.Hour))),
+		"provenance key used for evidence": a.prov.Evidence(passingFor(reg, d, "hello-skill", "1.0.0", clock.Add(-time.Hour))),
 	} {
 		if err := submit(env); err == nil {
 			t.Errorf("%s: expected rejection", name)
@@ -154,7 +154,7 @@ func TestEvidenceDrivesScanStatusAndTransitions(t *testing.T) {
 		}
 	}
 
-	first := trusttest.PassingEvidence(d, "hello-skill", "1.0.0", clock.Add(-2*time.Hour))
+	first := passingFor(reg, d, "hello-skill", "1.0.0", clock.Add(-2*time.Hour))
 	if err := submit(a.ev.Evidence(first)); err != nil || scan() != trust.ScanPassed {
 		t.Fatalf("passing evidence: err=%v scan=%s", err, scan())
 	}
@@ -163,19 +163,19 @@ func TestEvidenceDrivesScanStatusAndTransitions(t *testing.T) {
 	if err := submit(a.ev.Evidence(first)); err != nil {
 		t.Errorf("identical evidence must be idempotent: %v", err)
 	}
-	if err := submit(a.ev.Evidence(trusttest.PassingEvidence(d, "hello-skill", "1.0.0", clock.Add(-time.Hour)))); err != nil {
+	if err := submit(a.ev.Evidence(passingFor(reg, d, "hello-skill", "1.0.0", clock.Add(-time.Hour)))); err != nil {
 		t.Errorf("newer evidence must refresh: %v", err)
 	}
 	if err := submit(a.ev.Evidence(first)); !errors.Is(err, ErrEvidenceReplay) {
 		t.Errorf("replaying superseded evidence must be refused as replay, got %v", err)
 	}
 	// A failing result downgrades, and failed is terminal.
-	bad := trusttest.PassingEvidence(d, "hello-skill", "1.0.0", clock.Add(-30*time.Minute))
+	bad := passingFor(reg, d, "hello-skill", "1.0.0", clock.Add(-30*time.Minute))
 	bad.Status, bad.Verdict = "FAIL", "BLOCK"
 	if err := submit(a.ev.Evidence(bad)); err != nil || scan() != trust.ScanFailed {
 		t.Fatalf("failing evidence: err=%v scan=%s", err, scan())
 	}
-	if err := submit(a.ev.Evidence(trusttest.PassingEvidence(d, "hello-skill", "1.0.0", clock.Add(-time.Minute)))); err == nil || scan() != trust.ScanFailed {
+	if err := submit(a.ev.Evidence(passingFor(reg, d, "hello-skill", "1.0.0", clock.Add(-time.Minute)))); err == nil || scan() != trust.ScanFailed {
 		t.Fatalf("failed must stay failed: err=%v scan=%s", err, scan())
 	}
 }
@@ -308,7 +308,7 @@ func TestPromotionAndActivationGatesNeedFreshVerifiedEvidence(t *testing.T) {
 	if err := reg.SetDistTag(ctx, "test", "hello-skill", "stable", "1.0.0", "bob"); err == nil {
 		t.Fatal("verified but unscanned must not be taggable")
 	}
-	ev := a.ev.Evidence(trusttest.PassingEvidence(sv.DigestSHA256, "hello-skill", "1.0.0", clock.Add(-time.Hour)))
+	ev := a.ev.Evidence(passingFor(reg, sv.DigestSHA256, "hello-skill", "1.0.0", clock.Add(-time.Hour)))
 	if _, err := reg.SubmitSignedEvidence(ctx, "skill", "test", "hello-skill", "1.0.0", &ev, "ci"); err != nil {
 		t.Fatal(err)
 	}
@@ -357,7 +357,7 @@ func TestDownloadRefusesWithdrawnVersionsAndVerifiesDigest(t *testing.T) {
 	}
 
 	// failed scan
-	bad := trusttest.PassingEvidence(sv.DigestSHA256, "hello-skill", "1.0.0", time.Now().Add(-time.Minute))
+	bad := passingFor(reg, sv.DigestSHA256, "hello-skill", "1.0.0", time.Now().Add(-time.Minute))
 	bad.Status, bad.Verdict = "FAIL", "BLOCK"
 	env := a.ev.Evidence(bad)
 	if _, err := reg.SubmitSignedEvidence(ctx, "skill", "test", "hello-skill", "1.0.0", &env, "ci"); err != nil {
@@ -477,7 +477,7 @@ func TestPromotionNeedsVerifiedSignatureEvenWithPassedScan(t *testing.T) {
 	ctx := context.Background()
 	a := newAttestor(t, reg, "test")
 	sv, _ := publishSkill(t, reg, nil, "alice")
-	ev := a.ev.Evidence(trusttest.PassingEvidence(sv.DigestSHA256, "hello-skill", "1.0.0", reg.now().Add(-time.Hour)))
+	ev := a.ev.Evidence(passingFor(reg, sv.DigestSHA256, "hello-skill", "1.0.0", reg.now().Add(-time.Hour)))
 	if _, err := reg.SubmitSignedEvidence(ctx, "skill", "test", "hello-skill", "1.0.0", &ev, "ci"); err != nil {
 		t.Fatal(err)
 	}
