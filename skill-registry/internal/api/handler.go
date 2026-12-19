@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -93,6 +94,15 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 		r.Get("/auth/verify-email", h.VerifyEmail)
 		r.Post("/auth/verify-email", h.VerifyEmail)
 
+		// Evidence retrieval: authenticated and authorised per namespace (consumer role), never public.
+		r.Group(func(r chi.Router) {
+			r.Use(h.auth.Middleware("read"))
+			r.Get("/skills/{namespace}/{name}/versions/{version}/evidence", h.ListEvidence)
+			r.Get("/skills/{namespace}/{name}/versions/{version}/evidence/{digest}", h.GetEvidence)
+			r.Get("/artifacts/{kind}/{namespace}/{name}/versions/{version}/evidence", h.ListEvidence)
+			r.Get("/artifacts/{kind}/{namespace}/{name}/versions/{version}/evidence/{digest}", h.GetEvidence)
+		})
+
 		// Public read endpoints (no auth required)
 		r.Group(func(r chi.Router) {
 			r.Use(h.auth.Middleware())
@@ -107,6 +117,7 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 			r.Get("/skills", h.ListSkills)
 			r.Get("/skills/{namespace}/{name}", h.GetSkill)
 			r.Get("/skills/{namespace}/{name}/resolve", h.ResolveSkill)
+			r.Get("/artifacts/{kind}/{namespace}/{name}/resolve", h.ResolveArtifact)
 			r.Get("/skills/{namespace}/{name}/dist-tags", h.ListDistTags)
 			r.Get("/skills/{namespace}/{name}/versions/{version}", h.GetVersion)
 			r.Get("/skills/{namespace}/{name}/versions/{version}/download", h.Download)
@@ -220,6 +231,15 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 			r.Delete("/admin/users/{username}", h.AdminDeleteUser)
 			r.Get("/admin/namespaces", h.AdminListNamespaces)
 			r.Put("/admin/namespaces/{namespace}/verify", h.AdminVerifyNamespace)
+		})
+
+		// Trusted signing keys: public keys are readable by namespace readers, managed by administrators only.
+		r.With(h.auth.Middleware("read")).Get("/namespaces/{namespace}/keys", h.ListTrustedKeys)
+		r.Group(func(r chi.Router) {
+			r.Use(h.auth.Middleware("admin"))
+			r.Post("/namespaces/{namespace}/keys", h.RegisterTrustedKey)
+			r.Post("/namespaces/{namespace}/keys/rotate", h.RotateTrustedKey)
+			r.Post("/namespaces/{namespace}/keys/revoke", h.RevokeTrustedKey)
 		})
 
 		// Metrics — public so infra scrapers work without a token
@@ -356,8 +376,12 @@ func (h *Handler) Publish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Enforce namespace membership — open when no members are configured.
-	if !h.requireNamespaceRole(w, r, namespace, "maintainer") {
+	// Enforce namespace membership; unclaimed namespaces are not writable.
+	if !h.requireNamespaceRole(w, r, namespace, "publisher") {
+		return
+	}
+	provenance, ok := h.provenanceFromHeader(w, r)
+	if !ok {
 		return
 	}
 
@@ -371,13 +395,15 @@ func (h *Handler) Publish(w http.ResponseWriter, r *http.Request) {
 	// Publish
 	actor := auth.ActorFromContext(ctx)
 	skillVersion, err := h.registry.Publish(ctx, namespace, name, version, data, packageType, registry.PublishOptions{
-		Force:           force,
-		CreatedBy:       actor,
-		Source:          "local",
-		SignatureDigest: r.Header.Get("X-SkillForge-Signature"),
+		Force:              force,
+		CreatedBy:          actor,
+		Source:             "local",
+		ProvenanceEnvelope: provenance,
 	})
 	if err != nil {
-		if strings.Contains(err.Error(), "already exists") {
+		if errors.Is(err, registry.ErrSignatureRejected) || errors.Is(err, registry.ErrIntegrity) {
+			writeTrustError(w, err, "PUBLISH_FAILED")
+		} else if strings.Contains(err.Error(), "already exists") {
 			WriteError(w, http.StatusConflict, "VERSION_EXISTS", err.Error())
 		} else if strings.Contains(err.Error(), "validation failed") {
 			WriteError(w, http.StatusBadRequest, "VALIDATION_FAILED", err.Error())
@@ -450,35 +476,6 @@ func (h *Handler) ListSkills(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, http.StatusOK, registryapi.SearchResponse{Results: results, Total: skills.Total})
 }
 
-func (h *Handler) ResolveSkill(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	namespace := chi.URLParam(r, "namespace")
-	name := chi.URLParam(r, "name")
-	constraint := r.URL.Query().Get("constraint")
-	if constraint == "" {
-		constraint = "*"
-	}
-	_, versions, err := h.registry.GetSkill(ctx, namespace, name)
-	if err != nil {
-		WriteError(w, http.StatusNotFound, "SKILL_NOT_FOUND", err.Error())
-		return
-	}
-	resolved := resolveAPIVersion(versions, constraint)
-	if resolved == nil {
-		WriteError(w, http.StatusNotFound, "NO_MATCHING_VERSION", "no version satisfies the requested constraint")
-		return
-	}
-	WriteJSON(w, http.StatusOK, registryapi.ResolveResponse{
-		Namespace:      namespace,
-		Name:           name,
-		Version:        resolved.Version,
-		DownloadURL:    h.downloadURL(r, namespace, name, resolved.Version),
-		SHA256:         resolved.DigestSHA256,
-		PackageType:    resolved.PackageType,
-		CompatibleWith: compatibleWithPlatforms(resolved.AgentCompatibility),
-	})
-}
-
 func (h *Handler) DeprecateVersion(w http.ResponseWriter, r *http.Request) {
 	h.governVersion(w, r, "deprecate")
 }
@@ -493,7 +490,11 @@ func (h *Handler) UnyankVersion(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) governVersion(w http.ResponseWriter, r *http.Request, action string) {
 	namespace := chi.URLParam(r, "namespace")
-	if !h.requireNamespaceRole(w, r, namespace, "maintainer") {
+	role := "maintainer"
+	if action == "unyank" {
+		role = "promoter" // re-exposing a withdrawn version is a promotion decision
+	}
+	if !h.requireNamespaceRole(w, r, namespace, role) {
 		return
 	}
 	var body struct {
@@ -544,6 +545,28 @@ func (h *Handler) GetSkill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A version whose signer was revoked, whose evidence was rejected or whose scan failed is FLAGGED as withdrawn (yanked with the reason) and is never
+	// the "latest" version: a listing must not advertise something the registry will refuse to serve.
+	apiVersions := toRegistryAPIVersions(versions)
+	latest := skill.LatestVersion
+	for i, v := range versions {
+		if reason := h.registry.WithdrawnReason(ctx, namespace, name, v); reason != "" {
+			if !apiVersions[i].Yanked {
+				apiVersions[i].Yanked = true
+				apiVersions[i].YankReason = reason
+			}
+			if v.Version == latest {
+				latest = ""
+			}
+		}
+	}
+	if latest == "" && skill.LatestVersion != "" {
+		for i, v := range versions {
+			if !apiVersions[i].Yanked && (latest == "" || apiCompareVersion(v.Version, latest) > 0) {
+				latest = v.Version
+			}
+		}
+	}
 	type skillDetailsResponse struct {
 		registryapi.SkillInfoResponse
 		DistTags map[string]string `json:"dist_tags,omitempty"`
@@ -552,11 +575,11 @@ func (h *Handler) GetSkill(w http.ResponseWriter, r *http.Request) {
 		SkillInfoResponse: registryapi.SkillInfoResponse{
 			Namespace:     skill.Namespace,
 			Name:          skill.Name,
-			LatestVersion: skill.LatestVersion,
+			LatestVersion: latest,
 			Description:   skill.Description,
 			Tags:          skill.Tags,
 			Owners:        skill.Owners,
-			Versions:      toRegistryAPIVersions(versions),
+			Versions:      apiVersions,
 		},
 		DistTags: distTags,
 	})
@@ -590,9 +613,22 @@ func (h *Handler) Download(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "name")
 	version := chi.URLParam(r, "version")
 
-	data, skillVersion, err := h.registry.Download(ctx, namespace, name, version)
+	forensic, ok := h.forensicAllowed(w, r)
+	if !ok {
+		return
+	}
+	var data []byte
+	var skillVersion *metadata.SkillVersion
+	var err error
+	if forensic {
+		data, skillVersion, err = h.registry.DownloadForensic(ctx, namespace, name, version, auth.ActorFromContext(ctx))
+	} else {
+		data, skillVersion, err = h.registry.Download(ctx, namespace, name, version)
+	}
 	if err != nil {
-		if strings.Contains(err.Error(), "not found") {
+		if errors.Is(err, registry.ErrWithdrawn) || errors.Is(err, registry.ErrIntegrity) {
+			writeTrustError(w, err, "DOWNLOAD_FAILED")
+		} else if strings.Contains(err.Error(), "not found") {
 			WriteError(w, http.StatusNotFound, "NOT_FOUND", "Package not found")
 		} else {
 			h.logger.Error("download failed", "error", err)
@@ -632,6 +668,9 @@ func (h *Handler) ListDistTags(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) SetDistTag(w http.ResponseWriter, r *http.Request) {
+	if !h.requirePromoter(w, r, chi.URLParam(r, "namespace")) {
+		return
+	}
 	var req struct {
 		Version string `json:"version"`
 	}
@@ -652,7 +691,7 @@ func (h *Handler) SetDistTag(w http.ResponseWriter, r *http.Request) {
 			WriteError(w, http.StatusNotFound, "NOT_FOUND", err.Error())
 			return
 		}
-		WriteError(w, http.StatusBadRequest, "INVALID_DIST_TAG", err.Error())
+		writeTrustError(w, err, "INVALID_DIST_TAG")
 		return
 	}
 	WriteJSON(w, http.StatusOK, map[string]string{"tag": chi.URLParam(r, "tag"), "version": req.Version})
@@ -997,41 +1036,6 @@ func contains(slice []string, item string) bool {
 		}
 	}
 	return false
-}
-
-func resolveAPIVersion(versions []metadata.SkillVersion, constraint string) *metadata.SkillVersion {
-	var candidates []metadata.SkillVersion
-	var deprecated []metadata.SkillVersion
-	for _, version := range versions {
-		if version.Yanked {
-			continue
-		}
-		if !(constraint == "" || constraint == "*" || constraint == "latest" || version.Version == constraint || apiCaretAllows(constraint, version.Version)) {
-			continue
-		}
-		if version.Deprecated {
-			deprecated = append(deprecated, version)
-		} else {
-			candidates = append(candidates, version)
-		}
-	}
-	if len(candidates) == 0 {
-		candidates = deprecated
-	}
-	if len(candidates) == 0 {
-		return nil
-	}
-	sort.Slice(candidates, func(i, j int) bool { return apiCompareVersion(candidates[i].Version, candidates[j].Version) > 0 })
-	return &candidates[0]
-}
-
-func apiCaretAllows(constraint, version string) bool {
-	if !strings.HasPrefix(constraint, "^") {
-		return false
-	}
-	base := strings.TrimPrefix(constraint, "^")
-	bp, vp := apiVersionParts(base), apiVersionParts(version)
-	return vp[0] == bp[0] && apiCompareVersion(version, base) >= 0
 }
 
 func apiCompareVersion(a, b string) int {

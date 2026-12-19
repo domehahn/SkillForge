@@ -28,7 +28,6 @@ type Options struct {
 	OutputDir    string
 	SourceCommit string
 	Provenance   bool
-	Sign         bool
 	DryRun       bool
 }
 
@@ -43,7 +42,6 @@ type Result struct {
 	Manifest      spec.PackageManifest    `json:"manifest"`
 	SkillManifest *metadata.SkillManifest `json:"skill_manifest,omitempty"`
 	Warnings      []string                `json:"warnings,omitempty"`
-	Signature     string                  `json:"signature,omitempty"`
 }
 
 type fileEntry struct {
@@ -133,9 +131,6 @@ func Build(skillDir string, opts Options, validator *validation.Validator) (*Res
 		SHA256: digestHex, PackageType: opts.Format, Manifest: pkgManifest,
 		SkillManifest: metadata.SkillManifestFromSpec(manifest), Warnings: validationResult.Warnings,
 	}
-	if opts.Sign {
-		result.Signature = LocalSignature(digestHex)
-	}
 	if !opts.DryRun {
 		if err := os.MkdirAll(opts.OutputDir, 0755); err != nil {
 			return nil, nil, err
@@ -146,11 +141,6 @@ func Build(skillDir string, opts Options, validator *validation.Validator) (*Res
 		}
 	}
 	return result, data, nil
-}
-
-func LocalSignature(digest string) string {
-	sum := sha256.Sum256([]byte("skillforge-local-signer:" + digest))
-	return "local-sha256:" + hex.EncodeToString(sum[:])
 }
 
 func collectFiles(root string) ([]fileEntry, error) {

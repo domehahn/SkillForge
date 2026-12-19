@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"sort"
 	"testing"
 
 	"github.com/skillforge/skill-registry/internal/metadata"
@@ -17,10 +18,14 @@ import (
 	"github.com/skillforge/skill-registry/internal/validation"
 )
 
+// testDataDir is the blob directory of the registry most recently built by setupTestRegistry.
+var testDataDir string
+
 func setupTestRegistry(t *testing.T) (*Registry, func()) {
 	tmpDir := t.TempDir()
 	dbPath := filepath.Join(tmpDir, "test.db")
 	dataDir := filepath.Join(tmpDir, "data")
+	testDataDir = dataDir
 
 	repo, err := metadata.NewRepository(dbPath)
 	if err != nil {
@@ -110,30 +115,40 @@ func TestDistTagsAndDownloadCount(t *testing.T) {
 	ctx := context.Background()
 	data := createTestPackage(t)
 
-	if _, err := reg.Publish(ctx, "test", "hello-skill", "1.0.0", data, "tgz", PublishOptions{CreatedBy: "test-user"}); err != nil {
+	sv, err := reg.Publish(ctx, "test", "hello-skill", "1.0.0", data, "tgz", PublishOptions{CreatedBy: "test-user"})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.SetDistTag(ctx, "test", "hello-skill", "stable", "1.0.0", "test-user"); err != nil {
+	if err := reg.SetDistTag(ctx, "test", "hello-skill", "stable", "1.0.0", "promoter"); err == nil {
+		t.Fatal("tagging an unverified version must be refused")
+	}
+	newAttestor(t, reg, "test").attest("skill", "hello-skill", "1.0.0", sv.DigestSHA256)
+	if err := reg.SetDistTag(ctx, "test", "hello-skill", "stable", "1.0.0", "test-user"); err == nil {
+		t.Fatal("self-tagging must be refused")
+	}
+	if err := reg.SetDistTag(ctx, "test", "hello-skill", "stable", "1.0.0", "promoter"); err != nil {
 		t.Fatal(err)
 	}
 	tags, err := reg.ListDistTags(ctx, "test", "hello-skill")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tags["latest"] != "1.0.0" || tags["stable"] != "1.0.0" {
+	// "latest" is only a hint: publishing never moves a dist-tag, promotion does.
+	if _, ok := tags["latest"]; ok || tags["stable"] != "1.0.0" {
 		t.Fatalf("unexpected tags: %#v", tags)
 	}
 	if _, _, err := reg.Download(ctx, "test", "hello-skill", "stable"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := reg.Download(ctx, "test", "hello-skill", "latest"); err != nil {
-		t.Fatal(err)
+	// "latest" is not a tag any more (hint only), so it cannot be downloaded as a floating reference.
+	if _, _, err := reg.Download(ctx, "test", "hello-skill", "latest"); err == nil {
+		t.Fatal("latest must not resolve to a download without a promoted tag")
 	}
 	skill, versions, err := reg.GetSkill(ctx, "test", "hello-skill")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if skill.Downloads != 2 || versions[0].Downloads != 2 {
+	if skill.Downloads != 1 || versions[0].Downloads != 1 {
 		t.Fatalf("unexpected download counts: skill=%d version=%d", skill.Downloads, versions[0].Downloads)
 	}
 }
@@ -194,7 +209,10 @@ func TestDownload(t *testing.T) {
 	}
 }
 
-func createTestPackage(t *testing.T) []byte {
+func createTestPackage(t *testing.T) []byte { return createTestPackageVersion(t, "1.0.0") }
+
+// createTestPackageVersion builds a deterministic package (sorted entries) so digests are reproducible.
+func createTestPackageVersion(t *testing.T, version string) []byte {
 	var buf bytes.Buffer
 	gzw := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gzw)
@@ -203,15 +221,21 @@ func createTestPackage(t *testing.T) []byte {
 	sum := sha256.Sum256([]byte(skillMD))
 	files := map[string]string{
 		"SKILL.md":      skillMD,
-		"VERSION":       "1.0.0\n",
-		"skill.yaml":    "name: hello-skill\nnamespace: test\nversion: 1.0.0\ndescription: A test skill.\nowners:\n  - test-team\nlicense: MIT\ncompatible_with:\n  - codex\nentrypoint: SKILL.md\nsecurity:\n  requires_network: false\n  requires_secrets: false\n  writes_files: false\n  runs_commands: false\n",
-		"CHANGELOG.md":  "# Changelog\n\n## 1.0.0\n\n### Added\n- Initial test skill.\n",
+		"VERSION":       version + "\n",
+		"skill.yaml":    "name: hello-skill\nnamespace: test\nversion: " + version + "\ndescription: A test skill.\nowners:\n  - test-team\nlicense: MIT\ncompatible_with:\n  - codex\nentrypoint: SKILL.md\nsecurity:\n  requires_network: false\n  requires_secrets: false\n  writes_files: false\n  runs_commands: false\n",
+		"CHANGELOG.md":  "# Changelog\n\n## " + version + "\n\n### Added\n- Initial test skill.\n",
 		"README.md":     "# README",
-		"manifest.json": `{"spec_version":1,"name":"hello-skill","namespace":"test","version":"1.0.0","entrypoint":"SKILL.md","compatible_with":["codex"],"package_type":"tgz","packaged_by":"skforge","packaged_at":"1970-01-01T00:00:00Z"}`,
+		"manifest.json": `{"spec_version":1,"name":"hello-skill","namespace":"test","version":"` + version + `","entrypoint":"SKILL.md","compatible_with":["codex"],"package_type":"tgz","packaged_by":"skforge","packaged_at":"1970-01-01T00:00:00Z"}`,
 		"checksums.txt": hex.EncodeToString(sum[:]) + "  SKILL.md\n",
 	}
 
-	for name, content := range files {
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		content := files[name]
 		hdr := &tar.Header{
 			Name: name,
 			Mode: 0644,

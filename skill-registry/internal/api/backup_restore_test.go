@@ -45,7 +45,7 @@ func TestBackupAndRestore(t *testing.T) {
 	}
 
 	// Record the digest reported at publish time.
-	resolveResp, err := http.Get(src.URL + "/api/v1/skills/test/backup-skill/resolve")
+	resolveResp, err := http.Get(src.URL + "/api/v1/skills/test/backup-skill/versions/1.0.0")
 	if err != nil {
 		t.Fatalf("resolve on source: %v", err)
 	}
@@ -77,7 +77,7 @@ func TestBackupAndRestore(t *testing.T) {
 
 	// ── 4. Verify resolve returns the same version ────────────────────────────
 
-	r2, err := http.Get(restored.URL + "/api/v1/skills/test/backup-skill/resolve")
+	r2, err := http.Get(restored.URL + "/api/v1/skills/test/backup-skill/versions/1.0.0")
 	if err != nil {
 		t.Fatalf("resolve on restored: %v", err)
 	}

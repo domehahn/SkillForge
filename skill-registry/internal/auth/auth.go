@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"database/sql"
+	"net"
 	"net/http"
 	"strings"
 )
@@ -46,10 +47,16 @@ func (a *Authenticator) GetUserRepo() *UserRepository {
 func (a *Authenticator) Middleware(requiredScopes ...string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// If auth is disabled, allow all requests
+			// Authentication disabled: only the explicit loopback-only development mode gets here (config.Validate
+			// refuses to start otherwise). Defence in depth: anything that did not arrive over loopback, or that
+			// went through a proxy, is refused. The anonymous actor can read and publish/yank, nothing administrative.
 			if !a.enabled {
+				if !directLoopback(r) {
+					http.Error(w, `{"error": {"code": "FORBIDDEN", "message": "Unauthenticated mode accepts loopback connections only"}}`, http.StatusForbidden)
+					return
+				}
 				ctx := context.WithValue(r.Context(), actorKey, "anonymous")
-				ctx = context.WithValue(ctx, scopesKey, []string{"read", "write", "delete", "admin", "token:create", "token:revoke", "namespace:admin"})
+				ctx = context.WithValue(ctx, scopesKey, []string{"read", "write"})
 				next.ServeHTTP(w, r.WithContext(ctx))
 				return
 			}
@@ -94,6 +101,21 @@ func (a *Authenticator) Middleware(requiredScopes ...string) func(http.Handler) 
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
+}
+
+// directLoopback is true when the TCP peer is a loopback address and no proxy header is present.
+func directLoopback(r *http.Request) bool {
+	for _, h := range []string{"X-Forwarded-For", "Forwarded", "X-Real-Ip"} {
+		if r.Header.Get(h) != "" {
+			return false
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // ActorFromContext retrieves the actor from context

@@ -25,6 +25,30 @@ type Config struct {
 	Validation ValidationConfig `yaml:"validation"`
 	RateLimit  RateLimitConfig  `yaml:"rate_limit"`
 	Activation ActivationConfig `yaml:"activation"`
+	// SupplyChain holds the curated-namespace policies and the revocation relay (ADP-E06). Reviewed like code.
+	SupplyChain SupplyChainConfig `yaml:"supply_chain"`
+}
+
+// SupplyChainConfig configures the agentic artifact supply chain.
+type SupplyChainConfig struct {
+	// Namespaces maps a namespace to its policy. A curated namespace accepts only versions published with verified provenance from one of
+	// Sources and evidence carrying a signed declaration, license and BOM bound to the stored tree and the provenance.
+	Namespaces map[string]NamespaceSupplyChainConfig `yaml:"namespaces"`
+	// RevocationRelay relays every withdrawn version (yank, signer revocation, failed scan) to the admission gate.
+	RevocationRelay RevocationRelayConfig `yaml:"revocation_relay"`
+}
+
+// NamespaceSupplyChainConfig is the policy of one namespace.
+type NamespaceSupplyChainConfig struct {
+	Curated bool     `yaml:"curated"`
+	Sources []string `yaml:"sources"`
+}
+
+// RevocationRelayConfig names the skgate the registry relays revocations to. The token is read from the environment variable TokenEnv
+// (a skgate admin token used for this purpose only), never from the file.
+type RevocationRelayConfig struct {
+	SkgateURL string `yaml:"skgate_url"`
+	TokenEnv  string `yaml:"token_env"`
 }
 
 // TLSConfig holds TLS configuration
@@ -131,7 +155,11 @@ type DatabaseConfig struct {
 
 // AuthConfig holds authentication configuration
 type AuthConfig struct {
-	Enabled                  bool         `yaml:"enabled"`
+	Enabled bool `yaml:"enabled"`
+	// InsecureLoopbackDev is the ONLY way to run without authentication: anonymous requests may then
+	// publish and yank, which is why the server must listen on a loopback address and refuses requests
+	// that did not arrive over loopback or carry proxy headers. It has no effect when Enabled is true.
+	InsecureLoopbackDev      bool         `yaml:"insecure_loopback_dev"`
 	BcryptCost               int          `yaml:"bcrypt_cost"`
 	RequireEmailVerification bool         `yaml:"require_email_verification"`
 	Tokens                   []TokenEntry `yaml:"tokens"`
@@ -314,6 +342,9 @@ func applyEnvOverrides(cfg *Config) {
 	if v := os.Getenv("SKILL_REGISTRY_AUTH_ENABLED"); v != "" {
 		cfg.Auth.Enabled = strings.ToLower(v) == "true" || v == "1"
 	}
+	if v := os.Getenv("SKILL_REGISTRY_AUTH_INSECURE_LOOPBACK_DEV"); v != "" {
+		cfg.Auth.InsecureLoopbackDev = strings.ToLower(v) == "true" || v == "1"
+	}
 	if v := os.Getenv("SKILL_REGISTRY_AUTH_BCRYPT_COST"); v != "" {
 		if i, err := strconv.Atoi(v); err == nil {
 			cfg.Auth.BcryptCost = i
@@ -424,6 +455,12 @@ func (cfg *Config) Validate() error {
 	if cfg.Server.Addr == "" {
 		return fmt.Errorf("server.addr must not be empty")
 	}
+	if err := cfg.SupplyChain.validate(); err != nil {
+		return err
+	}
+	if err := cfg.validateAuthMode(); err != nil {
+		return err
+	}
 	if cfg.Storage.DataDir == "" {
 		return fmt.Errorf("storage.data_dir must not be empty")
 	}
@@ -507,6 +544,38 @@ func (cfg *Config) Validate() error {
 	return nil
 }
 
+// validateAuthMode makes authentication mandatory in every mode. The single exception is the explicit
+// development switch auth.insecure_loopback_dev, which additionally demands a loopback listen address.
+func (cfg *Config) validateAuthMode() error {
+	if cfg.Auth.Enabled {
+		return nil
+	}
+	if !cfg.Auth.InsecureLoopbackDev {
+		return fmt.Errorf("auth.enabled must be true: anonymous publish and yank are not available. " +
+			"For local development on a loopback address only, set auth.insecure_loopback_dev: true explicitly")
+	}
+	host, _, err := net.SplitHostPort(cfg.Server.Addr)
+	if err != nil {
+		return fmt.Errorf("server.addr %q is not host:port: %w", cfg.Server.Addr, err)
+	}
+	if !IsLoopbackHost(host) {
+		return fmt.Errorf("auth.insecure_loopback_dev requires server.addr to name a loopback host (127.0.0.1, ::1 or localhost), got %q", cfg.Server.Addr)
+	}
+	if cfg.Production.Mode || cfg.Production.Enforce {
+		return fmt.Errorf("auth.insecure_loopback_dev is not permitted in production mode")
+	}
+	return nil
+}
+
+// IsLoopbackHost reports whether host is localhost or a loopback IP literal. An empty host (":8080") listens on every interface and is not loopback.
+func IsLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
 // ProductionIssues returns configuration gaps that matter for production operation.
 func (cfg *Config) ProductionIssues() []string {
 	var issues []string
@@ -521,6 +590,9 @@ func (cfg *Config) ProductionIssues() []string {
 	}
 	if !cfg.Auth.Enabled {
 		issues = append(issues, "auth.enabled must be true")
+	}
+	if cfg.Auth.InsecureLoopbackDev {
+		issues = append(issues, "auth.insecure_loopback_dev must not be set")
 	}
 	if cfg.Auth.BcryptCost < 12 {
 		issues = append(issues, "auth.bcrypt_cost should be at least 12")
@@ -569,4 +641,31 @@ func (cfg *Config) ResolveTokens() map[string][]string {
 		}
 	}
 	return tokens
+}
+
+func (sc *SupplyChainConfig) validate() error {
+	for ns, p := range sc.Namespaces {
+		if strings.TrimSpace(ns) == "" {
+			return fmt.Errorf("supply_chain.namespaces: empty namespace name")
+		}
+		if !p.Curated {
+			if len(p.Sources) > 0 {
+				return fmt.Errorf("supply_chain.namespaces.%s: sources are only meaningful for a curated namespace", ns)
+			}
+			continue
+		}
+		if len(p.Sources) == 0 {
+			return fmt.Errorf("supply_chain.namespaces.%s: a curated namespace needs at least one source repository", ns)
+		}
+		for _, src := range p.Sources {
+			if !strings.HasPrefix(src, "https://") || strings.ContainsAny(src, " \t\n*?") {
+				return fmt.Errorf("supply_chain.namespaces.%s: source %q must be an exact https repository URL", ns, src)
+			}
+		}
+	}
+	r := sc.RevocationRelay
+	if (r.SkgateURL == "") != (r.TokenEnv == "") {
+		return fmt.Errorf("supply_chain.revocation_relay: skgate_url and token_env must be set together")
+	}
+	return nil
 }

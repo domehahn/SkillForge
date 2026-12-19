@@ -264,38 +264,33 @@ func TestPublishReturnsContractDTO(t *testing.T) {
 	}
 }
 
-// 3. GET /resolve returns a well-formed registryapi.ResolveResponse.
-func TestResolveReturnsContractDTO(t *testing.T) {
+// 3. GET /resolve is a policy resolution: a version without a verified signature and an accepted evidence
+// reference is never returned, "latest" included. The positive DTO case lives in evidence_http_test.go.
+func TestResolveRefusesUnverifiedVersions(t *testing.T) {
 	srv := newTestServer(t)
 	srv.publish(t, "test", "my-skill", "2.1.0", buildTgzPackage(t, "test", "my-skill", "2.1.0"))
 
-	resp, err := http.Get(srv.url("/api/v1/skills/test/my-skill/resolve"))
+	for _, path := range []string{"/resolve", "/resolve?constraint=latest", "/resolve?constraint=2.1.0", "/resolve?constraint=^2.0.0"} {
+		resp, err := http.Get(srv.url("/api/v1/skills/test/my-skill" + path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := jsonBody(t, resp)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusConflict {
+			t.Errorf("%s: unverified version must not resolve, got %d", path, resp.StatusCode)
+		}
+		if body["error"] == nil {
+			t.Errorf("%s: error response must contain 'error' field", path)
+		}
+	}
+	resp, err := http.Get(srv.url("/api/v1/skills/test/my-skill/resolve?policy=anything"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200, got %d", resp.StatusCode)
-	}
-
-	var body registryapi.ResolveResponse
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		t.Fatal(err)
-	}
-	if body.Version != "2.1.0" {
-		t.Errorf("version: want 2.1.0, got %q", body.Version)
-	}
-	if body.SHA256 == "" {
-		t.Error("ResolveResponse.sha256 must not be empty")
-	}
-	if body.DownloadURL == "" {
-		t.Error("ResolveResponse.download_url must not be empty")
-	}
-	if body.PackageType == "" {
-		t.Error("ResolveResponse.package_type must not be empty")
-	}
-	if len(body.CompatibleWith) == 0 {
-		t.Error("ResolveResponse.compatible_with must not be empty")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("unknown policy must be 400, got %d", resp.StatusCode)
 	}
 }
 
@@ -409,69 +404,6 @@ func TestDownloadMatchesStoredSHA256(t *testing.T) {
 
 	if actualDigest != digestHeader {
 		t.Errorf("digest mismatch: header=%q actual=%q", digestHeader, actualDigest)
-	}
-}
-
-// 8. Resolve excludes yanked versions and returns the next best stable version.
-func TestResolveExcludesYankedVersions(t *testing.T) {
-	srv := newTestServer(t)
-	srv.publish(t, "test", "my-skill", "1.0.0", buildTgzPackage(t, "test", "my-skill", "1.0.0"))
-	srv.publish(t, "test", "my-skill", "1.1.0", buildTgzPackage(t, "test", "my-skill", "1.1.0"))
-
-	yankReq, _ := http.NewRequest("POST",
-		srv.url("/api/v1/skills/test/my-skill/versions/1.1.0/yank"),
-		bytes.NewBufferString(`{"reason":"broken"}`))
-	yankReq.Header.Set("Content-Type", "application/json")
-	yankResp, _ := http.DefaultClient.Do(yankReq)
-	yankResp.Body.Close()
-	if yankResp.StatusCode != http.StatusOK {
-		t.Fatalf("yank: expected 200, got %d", yankResp.StatusCode)
-	}
-
-	resp, err := http.Get(srv.url("/api/v1/skills/test/my-skill/resolve"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("resolve: expected 200, got %d", resp.StatusCode)
-	}
-
-	var body registryapi.ResolveResponse
-	json.NewDecoder(resp.Body).Decode(&body)
-	if body.Version != "1.0.0" {
-		t.Errorf("resolve should return 1.0.0 after yanking 1.1.0, got %q", body.Version)
-	}
-}
-
-// 9. Resolve falls back to deprecated versions when no stable version satisfies.
-func TestResolveFallsBackToDeprecatedWhenNothingElse(t *testing.T) {
-	srv := newTestServer(t)
-	srv.publish(t, "test", "my-skill", "1.0.0", buildTgzPackage(t, "test", "my-skill", "1.0.0"))
-
-	deprecateReq, _ := http.NewRequest("POST",
-		srv.url("/api/v1/skills/test/my-skill/versions/1.0.0/deprecate"),
-		bytes.NewBufferString(`{"reason":"old"}`))
-	deprecateReq.Header.Set("Content-Type", "application/json")
-	deprecateResp, _ := http.DefaultClient.Do(deprecateReq)
-	deprecateResp.Body.Close()
-	if deprecateResp.StatusCode != http.StatusOK {
-		t.Fatalf("deprecate: expected 200, got %d", deprecateResp.StatusCode)
-	}
-
-	resp, err := http.Get(srv.url("/api/v1/skills/test/my-skill/resolve"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("resolve: expected 200, got %d", resp.StatusCode)
-	}
-
-	var body registryapi.ResolveResponse
-	json.NewDecoder(resp.Body).Decode(&body)
-	if body.Version != "1.0.0" {
-		t.Errorf("resolve should fall back to deprecated 1.0.0, got %q", body.Version)
 	}
 }
 

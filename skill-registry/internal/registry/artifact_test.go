@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/skillforge/skill-registry/internal/metadata"
+	"github.com/skillforge/skill-registry/internal/trust"
+	"github.com/skillforge/skill-registry/internal/trust/trusttest"
 )
 
 func TestArtifactRegistryDependencyGraphAndLockfile(t *testing.T) {
@@ -52,7 +54,14 @@ func TestArtifactRegistryDependencyGraphAndLockfile(t *testing.T) {
 	if len(graph.Nodes) != 2 || len(graph.Edges) != 1 {
 		t.Fatalf("unexpected graph: %#v", graph)
 	}
-	if err := reg.PromoteArtifact(ctx, "agent", "demo", "reviewer", "1.0.0", "production", "tester"); err != nil {
+	if err := reg.PromoteArtifact(ctx, "agent", "demo", "reviewer", "1.0.0", "production", "promoter"); err == nil {
+		t.Fatal("promotion of an unverified, unscanned version must be refused")
+	}
+	newAttestor(t, reg, "demo").attest("agent", "reviewer", "1.0.0", result.Version.DigestSHA256)
+	if err := reg.PromoteArtifact(ctx, "agent", "demo", "reviewer", "1.0.0", "production", "tester"); err == nil {
+		t.Fatal("the publishing identity must not promote its own version")
+	}
+	if err := reg.PromoteArtifact(ctx, "agent", "demo", "reviewer", "1.0.0", "production", "promoter"); err != nil {
 		t.Fatal(err)
 	}
 	resolved, err := reg.ResolveArtifactVersion(ctx, "agent", "demo", "reviewer", "production")
@@ -81,13 +90,28 @@ func TestActivationRequiresScanApprovalAndRejectsStaleReports(t *testing.T) {
 	if _, err := reg.ChangeActivation(ctx, "demo", "model-runtime", "local-llm", "", "approve", "test", "owner", false); err == nil {
 		t.Fatal("approval should require a passing scan")
 	}
-	if err := reg.SetArtifactAttestation(ctx, "model-runtime", "demo", "local-llm", "1.0.0", "verified", "passed"); err != nil {
+	// Self-approval by the publishing identity is refused even with perfect evidence.
+	sigKey, evKey := trusttest.NewSigner(), trusttest.NewSigner()
+	if _, err := reg.RegisterTrustedKey(ctx, "demo", sigKey.PubB64, "provenance", "", nil, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reg.ChangeActivation(ctx, "demo", "model-runtime", "local-llm", "", "approve", "reviewed", "owner", true); err != nil {
+	if _, err := reg.RegisterTrustedKey(ctx, "demo", evKey.PubB64, "evidence", "", nil, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	a, err := reg.ChangeActivation(ctx, "demo", "model-runtime", "local-llm", "", "activate", "approved", "owner", true)
+	prov, ev := sigKey.Provenance(result.Version.DigestSHA256), evKey.Evidence(passingFor(reg, result.Version.DigestSHA256, "local-llm", "1.0.0", time.Now()))
+	for _, env := range []trust.Envelope{prov, ev} {
+		env := env
+		if _, err := reg.SubmitSignedEvidence(ctx, "model-runtime", "demo", "local-llm", "1.0.0", &env, "ci"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := reg.ChangeActivation(ctx, "demo", "model-runtime", "local-llm", "", "approve", "self", "owner", true); err == nil {
+		t.Fatal("the publishing identity must not approve its own version")
+	}
+	if _, err := reg.ChangeActivation(ctx, "demo", "model-runtime", "local-llm", "", "approve", "reviewed", "approver", true); err != nil {
+		t.Fatal(err)
+	}
+	a, err := reg.ChangeActivation(ctx, "demo", "model-runtime", "local-llm", "", "activate", "approved", "approver", true)
 	if err != nil {
 		t.Fatal(err)
 	}

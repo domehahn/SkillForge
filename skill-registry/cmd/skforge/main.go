@@ -80,7 +80,7 @@ func printUsage() {
 	fmt.Println()
 	fmt.Println("Usage:")
 	fmt.Println("  skforge login")
-	fmt.Println("  skforge package <skill-dir> [--output-dir dist] [--format tgz|zip] [--source-commit sha] [--provenance] [--sign] [--dry-run]")
+	fmt.Println("  skforge package <skill-dir> [--output-dir dist] [--format tgz|zip] [--source-commit sha] [--provenance] [--dry-run]")
 	fmt.Println("  skforge publish <path-or-dir> --registry <url>")
 	fmt.Println("  skforge search <query>")
 	fmt.Println("  skforge info <namespace>/<name>")
@@ -196,7 +196,8 @@ func publishCommand() {
 
 	pathOrArchive := os.Args[2]
 	registryURL, namespaceOverride, nameOverride, versionOverride := "", "", "", ""
-	force, dryRun, sign := false, false, false
+	force, dryRun := false, false
+	provenanceFile := ""
 	output := "text"
 
 	for i := 3; i < len(os.Args); i++ {
@@ -226,7 +227,13 @@ func publishCommand() {
 		case "--dry-run":
 			dryRun = true
 		case "--sign":
-			sign = true
+			fmt.Fprintln(os.Stderr, "--sign was removed: it produced an unkeyed checksum, not a signature. Create a DSSE provenance with `skil provenance create` and pass it with --provenance-file; the server verifies it against the namespace's registered keys.")
+			os.Exit(2)
+		case "--provenance-file":
+			if i+1 < len(os.Args) {
+				provenanceFile = os.Args[i+1]
+				i++
+			}
 		case "--output":
 			if i+1 < len(os.Args) {
 				output = os.Args[i+1]
@@ -259,7 +266,7 @@ func publishCommand() {
 	packageName := filepath.Base(pathOrArchive)
 
 	if info.IsDir() {
-		result, pkgData, err := packaging.Build(pathOrArchive, packaging.Options{Format: "tgz", DryRun: true, Sign: sign}, validation.NewValidator(1024, nil))
+		result, pkgData, err := packaging.Build(pathOrArchive, packaging.Options{Format: "tgz", DryRun: true}, validation.NewValidator(1024, nil))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Failed to package skill: %v\n", err)
 			os.Exit(1)
@@ -303,14 +310,18 @@ func publishCommand() {
 		return
 	}
 
-	signature := ""
-	if sign {
-		sum := sha256.Sum256(data)
-		signature = packaging.LocalSignature(hex.EncodeToString(sum[:]))
+	provenance := ""
+	if provenanceFile != "" {
+		raw, err := os.ReadFile(provenanceFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Failed to read provenance file: %v\n", err)
+			os.Exit(1)
+		}
+		provenance = string(raw)
 	}
 
 	c := client.NewClient(registryURL, cfg.Token)
-	skillVersion, err := c.PublishWithOptions(namespace, name, ver, data, contentType, force, signature)
+	skillVersion, err := c.PublishWithOptions(namespace, name, ver, data, contentType, force, provenance)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to publish: %v\n", err)
 		os.Exit(1)
@@ -322,9 +333,7 @@ func publishCommand() {
 	}
 	fmt.Printf("Published %s/%s@%s\n", namespace, name, ver)
 	fmt.Printf("Digest: sha256:%s\n", skillVersion.DigestSHA256)
-	if signature != "" {
-		fmt.Printf("Signature: %s\n", signature)
-	}
+	fmt.Printf("Signature status: %s (derived by the server)\n", skillVersion.SignatureStatus)
 	fmt.Printf("Package: %s\n", packageName)
 }
 
@@ -463,7 +472,7 @@ func validateCommand() {
 
 func packageCommand() {
 	if len(os.Args) < 3 {
-		fmt.Fprintln(os.Stderr, "Usage: skforge package <skill-dir> [--output-dir dist] [--format tgz|zip] [--source-commit sha] [--provenance] [--sign] [--dry-run] [--output json]")
+		fmt.Fprintln(os.Stderr, "Usage: skforge package <skill-dir> [--output-dir dist] [--format tgz|zip] [--source-commit sha] [--provenance] [--dry-run] [--output json]")
 		os.Exit(1)
 	}
 	opts := packaging.Options{Format: "tgz", OutputDir: "dist"}
@@ -488,7 +497,8 @@ func packageCommand() {
 		case "--provenance":
 			opts.Provenance = true
 		case "--sign":
-			opts.Sign = true
+			fmt.Fprintln(os.Stderr, "--sign was removed: use `skil provenance create` and `skforge publish --provenance-file`")
+			os.Exit(2)
 		case "--dry-run":
 			opts.DryRun = true
 		case "--output":
@@ -514,9 +524,6 @@ func packageCommand() {
 		fmt.Printf("Package: %s\n", result.Path)
 	}
 	fmt.Printf("Digest: sha256:%s\n", result.SHA256)
-	if result.Signature != "" {
-		fmt.Printf("Signature: %s\n", result.Signature)
-	}
 }
 
 func governanceCommand(action string) {

@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -53,7 +54,10 @@ func (c *Client) Publish(namespace, name, version string, data []byte, contentTy
 	return c.PublishWithOptions(namespace, name, version, data, contentType, false)
 }
 
-func (c *Client) PublishWithOptions(namespace, name, version string, data []byte, contentType string, force bool, signature ...string) (*metadata.SkillVersion, error) {
+// PublishWithOptions publishes a skill. provenance, when given, is a DSSE provenance
+// envelope (JSON, e.g. from `skil provenance create`); the server verifies it and
+// derives the signature status itself.
+func (c *Client) PublishWithOptions(namespace, name, version string, data []byte, contentType string, force bool, provenance ...string) (*metadata.SkillVersion, error) {
 	path := fmt.Sprintf("/api/v1/skills/%s/%s/versions/%s", namespace, name, version)
 	if force {
 		path += "?force=true"
@@ -61,8 +65,8 @@ func (c *Client) PublishWithOptions(namespace, name, version string, data []byte
 	headers := map[string]string{
 		"Content-Type": contentType,
 	}
-	if len(signature) > 0 && signature[0] != "" {
-		headers["X-SkillForge-Signature"] = signature[0]
+	if len(provenance) > 0 && provenance[0] != "" {
+		headers["X-SkillForge-Provenance"] = base64.StdEncoding.EncodeToString([]byte(provenance[0]))
 	}
 
 	resp, err := c.doRequest("PUT", path, bytes.NewReader(data), headers)
