@@ -80,6 +80,11 @@ type EvidenceOpts struct {
 	High      int
 	Issued    time.Time
 	Expires   time.Time
+	// TreeDigest is subject.tree_digest (skillspec tree digest v1 of the package); part of the canonical evidence_digest like in skil.
+	TreeDigest string
+	// Skill and SBOM are the signed members skil emits outside evidence_digest (skil.skill-declaration/v1, skil.skill-bom/v1).
+	Skill map[string]interface{}
+	SBOM  map[string]interface{}
 }
 
 // PassingEvidence returns options describing a clean, complete scan valid for 24h from issued.
@@ -100,6 +105,9 @@ func (s *Signer) EvidenceAs(o EvidenceOpts, keyID string) trust.Envelope {
 	if o.Version != "" {
 		subject["version"] = o.Version
 	}
+	if o.TreeDigest != "" {
+		subject["tree_digest"] = o.TreeDigest
+	}
 	scan := map[string]interface{}{"status": o.Status, "verdict": o.Verdict, "critical_count": 0, "high_count": o.High, "medium_count": 0, "low_count": 0}
 	verification := map[string]interface{}{"declared_vs_observed_match": false, "mismatches": []string{"verification evidence unavailable in scan result"}}
 	assurance := map[string]interface{}{"closure_state": o.Closure, "completeness_classification": "FULL", "completion_ratio": 1.0}
@@ -111,6 +119,7 @@ func (s *Signer) EvidenceAs(o EvidenceOpts, keyID string) trust.Envelope {
 		ArtifactType string `json:"artifact_type"`
 		Name         string `json:"name,omitempty"`
 		Version      string `json:"version,omitempty"`
+		TreeDigest   string `json:"tree_digest,omitempty"`
 	}
 	type orderedScan struct {
 		Status        string `json:"status"`
@@ -145,7 +154,7 @@ func (s *Signer) EvidenceAs(o EvidenceOpts, keyID string) trust.Envelope {
 		Risk            orderedRisk         `json:"risk"`
 		Complete        bool                `json:"complete"`
 		IssuedAt        string              `json:"issued_at"`
-	}{"1.0", "skil", "test", orderedSubject{"sha256:" + o.DigestHex, "compiled-skill", o.Name, o.Version},
+	}{"1.0", "skil", "test", orderedSubject{"sha256:" + o.DigestHex, "compiled-skill", o.Name, o.Version, o.TreeDigest},
 		orderedScan{o.Status, o.Verdict, 0, o.High, 0, 0},
 		orderedVerification{false, []string{"verification evidence unavailable in scan result"}},
 		orderedAssurance{o.Closure, "FULL", 1.0}, []string{}, orderedRisk{0, "UNVERIFIED"}, o.Complete, o.Issued.UTC().Format(time.RFC3339)})
@@ -157,6 +166,12 @@ func (s *Signer) EvidenceAs(o EvidenceOpts, keyID string) trust.Envelope {
 		"capabilities": []string{}, "risk": risk, "complete": o.Complete,
 		"issued_at": o.Issued.UTC().Format(time.RFC3339), "expires_at": o.Expires.UTC().Format(time.RFC3339),
 		"evidence_digest": "sha256:" + hex.EncodeToString(sum[:]),
+	}
+	if o.Skill != nil {
+		doc["skill"] = o.Skill
+	}
+	if o.SBOM != nil {
+		doc["sbom"] = o.SBOM
 	}
 	payload, _ := json.Marshal(doc)
 	return s.SignPayload(trust.PayloadTypeEvidenceV1, payload, keyID)

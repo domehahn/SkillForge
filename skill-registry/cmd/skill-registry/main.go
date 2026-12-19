@@ -72,6 +72,9 @@ func main() {
 	// Initialize registry
 	reg := registry.NewRegistry(repo, store, validator, logger)
 	reg.SetWebhookSigningKey(cfg.Security.WebhookSigningKey)
+	if err := configureSupplyChain(reg, cfg); err != nil {
+		log.Fatalf("Supply chain configuration: %v", err)
+	}
 
 	// Initialize authenticator
 	authenticator, err := auth.NewAuthenticatorWithBcryptCost(cfg.Auth.Enabled, repo.GetDB(), cfg.Auth.BcryptCost)
@@ -243,6 +246,7 @@ func runAdminCommand() {
 		fmt.Println("  skill-registry admin backup --output <dir> [--db <path>] [--data-dir <dir>]")
 		fmt.Println("  skill-registry admin production-check [--config <path>]")
 		fmt.Println("  skill-registry admin migrate-trust [--db <path> | --db-driver postgres --db-dsn <dsn>] [--dry-run]")
+		fmt.Println("  skill-registry admin relay-revocations [--config <path>]")
 		os.Exit(1)
 	}
 
@@ -257,6 +261,8 @@ func runAdminCommand() {
 		productionCheckCommand()
 	case "migrate-trust":
 		migrateTrustCommand()
+	case "relay-revocations":
+		relayRevocationsCommand()
 	default:
 		fmt.Fprintf(os.Stderr, "Unknown admin command: %s\n", subcommand)
 		os.Exit(1)

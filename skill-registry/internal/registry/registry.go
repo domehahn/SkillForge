@@ -33,6 +33,8 @@ type Registry struct {
 	logger            *slog.Logger
 	webhookSigningKey []byte
 	now               func() time.Time
+	policies          map[string]*trust.NamespacePolicy
+	relay             RevocationSink
 }
 
 // NewRegistry creates a new registry instance. storage may be either
@@ -126,6 +128,9 @@ func (r *Registry) Publish(ctx context.Context, namespace, name, version string,
 
 	provRes, err := r.verifyPublishProvenance(ctx, namespace, name, version, data, opts.ProvenanceEnvelope, opts.CreatedBy)
 	if err != nil {
+		return nil, err
+	}
+	if err := r.checkPublishPolicy(ctx, namespace, name, version, opts.CreatedBy, provRes); err != nil {
 		return nil, err
 	}
 
@@ -518,10 +523,12 @@ func (r *Registry) YankVersion(ctx context.Context, namespace, name, version, re
 	if err := r.repo.YankVersion(ctx, namespace, name, version, reason, actor); err != nil {
 		return err
 	}
-	return r.repo.LogAudit(ctx, &metadata.AuditLog{
+	err := r.repo.LogAudit(ctx, &metadata.AuditLog{
 		Action: "yank", Namespace: namespace, Name: name, Version: version,
 		Actor: actor, Success: true, Message: reason,
 	})
+	r.relayAfter(ctx, actor)
+	return err
 }
 
 func (r *Registry) UnyankVersion(ctx context.Context, namespace, name, version, actor string) error {
