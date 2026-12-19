@@ -3,6 +3,7 @@ package api_test
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -34,11 +35,19 @@ type authServer struct {
 	repo   *metadata.Repository
 	tokens map[string]string
 	clock  time.Time
+	authn  *auth.Authenticator
 }
 
 // newAuthServer starts the real router with authentication enabled and users
 // admin, pub (publisher), prom (promoter), own (owner), maint (maintainer), eve (no membership).
 func newAuthServer(t *testing.T) *authServer {
+	t.Helper()
+	return newAuthServerTLS(t, nil, nil)
+}
+
+// newAuthServerTLS is newAuthServer served over TLS with serverTLS (nil: plain HTTP) and, when certAuth is set,
+// client-certificate authentication.
+func newAuthServerTLS(t *testing.T, serverTLS *tls.Config, certAuth *auth.ClientCertAuth) *authServer {
 	t.Helper()
 	dir := t.TempDir()
 	repo, err := metadata.NewRepository(filepath.Join(dir, "r.db"))
@@ -64,7 +73,17 @@ func newAuthServer(t *testing.T) *authServer {
 	h := api.NewHandler(reg, authenticator, nil, logger, cfg)
 	router := chi.NewRouter()
 	h.RegisterRoutes(router)
-	a.srv = httptest.NewServer(router)
+	a.authn = authenticator
+	if certAuth != nil {
+		authenticator.SetClientCertAuth(certAuth)
+	}
+	if serverTLS != nil {
+		a.srv = httptest.NewUnstartedServer(router)
+		a.srv.TLS = serverTLS
+		a.srv.StartTLS()
+	} else {
+		a.srv = httptest.NewServer(router)
+	}
 	t.Cleanup(a.srv.Close)
 
 	ctx := context.Background()

@@ -68,6 +68,9 @@ func (h *Handler) logAudit(r *http.Request, actor, action, target string) {
 
 // RegisterRoutes registers all API routes
 func (h *Handler) RegisterRoutes(r chi.Router) {
+	// With client-certificate authentication every request, health and public reads included, needs a mapped certificate.
+	r.Use(h.auth.ClientCertificateGate)
+
 	// Health endpoints
 	r.Get("/healthz", h.HealthCheck)
 	r.Get("/readyz", h.ReadyCheck)

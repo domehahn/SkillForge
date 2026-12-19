@@ -18,6 +18,8 @@ const scopesKey contextKey = "scopes"
 type Authenticator struct {
 	enabled  bool
 	userRepo *UserRepository
+	// clientCerts, when set, makes a verified and mapped TLS client certificate the authentication of every request.
+	clientCerts *ClientCertAuth
 }
 
 // NewAuthenticator creates a new authenticator
@@ -47,6 +49,11 @@ func (a *Authenticator) GetUserRepo() *UserRepository {
 func (a *Authenticator) Middleware(requiredScopes ...string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Client-certificate (mTLS) authentication: the certificate is the identity; a bearer token may only narrow it.
+			if a.clientCerts != nil {
+				a.withCertPrincipal(w, r, requiredScopes, next)
+				return
+			}
 			// Authentication disabled: only the explicit loopback-only development mode gets here (config.Validate
 			// refuses to start otherwise). Defence in depth: anything that did not arrive over loopback, or that
 			// went through a proxy, is refused. The anonymous actor can read and publish/yank, nothing administrative.

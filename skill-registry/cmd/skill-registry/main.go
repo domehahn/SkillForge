@@ -82,6 +82,14 @@ func main() {
 		log.Fatalf("Failed to initialize authenticator: %v", err)
 	}
 
+	if cfg.TLS.ClientAuth.Enabled {
+		certAuth, err := auth.NewClientCertAuth(cfg.TLS.ClientAuth.Identities)
+		if err != nil {
+			log.Fatalf("tls.client_auth: %v", err)
+		}
+		authenticator.SetClientCertAuth(certAuth)
+	}
+
 	// Initialize audit log
 	auditRepo, err := audit.NewRepository(repo.GetDB())
 	if err != nil {
@@ -161,6 +169,14 @@ func main() {
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
+	}
+	if cfg.TLS.Enabled && cfg.TLS.ClientAuth.Enabled {
+		pool, err := auth.LoadClientCAPool(cfg.TLS.ClientAuth.CAFile)
+		if err != nil {
+			log.Fatalf("tls.client_auth: %v", err)
+		}
+		srv.TLSConfig = auth.ServerTLSConfig(pool)
+		logger.Info("mutual TLS enabled: a verified client certificate is required on every connection", "identities", len(cfg.TLS.ClientAuth.Identities))
 	}
 
 	// Start server in a goroutine

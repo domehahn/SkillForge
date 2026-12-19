@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/skillforge/skill-registry/internal/auth"
 )
 
 // Config represents the registry configuration
@@ -58,6 +60,20 @@ type TLSConfig struct {
 	KeyFile      string `yaml:"key_file"`
 	HTTPRedirect bool   `yaml:"http_redirect"` // redirect plain HTTP to HTTPS
 	HTTPAddr     string `yaml:"http_addr"`     // addr for the HTTP redirect listener
+	// ClientAuth enables mutual TLS: a client certificate issued by CAFile is required and verified on every connection
+	// and is the identity of every request (ADP-E06-R007). Reviewed like code.
+	ClientAuth ClientAuthConfig `yaml:"client_auth"`
+}
+
+// ClientAuthConfig configures TLS client-certificate authentication.
+type ClientAuthConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// CAFile is a PEM bundle of the CA certificates that issue client certificates. Only these are trusted for clients;
+	// the system roots never are.
+	CAFile string `yaml:"ca_file"`
+	// Identities maps certificates (exact URI SAN or exact subject CN) to existing principals and the scopes the
+	// certificate grants (for example separate read, publish and admin identities).
+	Identities []auth.ClientIdentity `yaml:"identities"`
 }
 
 // RateLimitConfig holds rate limiting configuration
@@ -448,6 +464,12 @@ func applyEnvOverrides(cfg *Config) {
 	if v := os.Getenv("SKILL_REGISTRY_TLS_KEY_FILE"); v != "" {
 		cfg.TLS.KeyFile = v
 	}
+	if v := os.Getenv("SKILL_REGISTRY_TLS_CLIENT_AUTH_ENABLED"); v != "" {
+		cfg.TLS.ClientAuth.Enabled = strings.ToLower(v) == "true" || v == "1"
+	}
+	if v := os.Getenv("SKILL_REGISTRY_TLS_CLIENT_CA_FILE"); v != "" {
+		cfg.TLS.ClientAuth.CAFile = v
+	}
 }
 
 // Validate checks that required fields are populated and consistent.
@@ -540,6 +562,34 @@ func (cfg *Config) Validate() error {
 		if _, err := os.Stat(cfg.TLS.KeyFile); err != nil {
 			return fmt.Errorf("tls.key_file %q: %w", cfg.TLS.KeyFile, err)
 		}
+	}
+	return cfg.validateClientAuth()
+}
+
+// validateClientAuth refuses an mTLS configuration that could not be enforced: it needs TLS on this listener, mandatory
+// authentication, a client CA bundle that parses and a non-empty, unambiguous identity mapping.
+func (cfg *Config) validateClientAuth() error {
+	ca := cfg.TLS.ClientAuth
+	if !ca.Enabled {
+		if ca.CAFile != "" || len(ca.Identities) > 0 {
+			return fmt.Errorf("tls.client_auth: ca_file/identities are set but client_auth.enabled is false; enable it or remove them")
+		}
+		return nil
+	}
+	if !cfg.TLS.Enabled {
+		return fmt.Errorf("tls.client_auth.enabled requires tls.enabled (the registry must terminate TLS itself to verify client certificates)")
+	}
+	if !cfg.Auth.Enabled {
+		return fmt.Errorf("tls.client_auth.enabled requires auth.enabled")
+	}
+	if ca.CAFile == "" {
+		return fmt.Errorf("tls.client_auth.ca_file is required")
+	}
+	if _, err := auth.LoadClientCAPool(ca.CAFile); err != nil {
+		return fmt.Errorf("tls.client_auth: %w", err)
+	}
+	if err := auth.ValidateClientIdentities(ca.Identities); err != nil {
+		return fmt.Errorf("tls.client_auth.identities: %w", err)
 	}
 	return nil
 }
