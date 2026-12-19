@@ -1038,41 +1038,6 @@ func contains(slice []string, item string) bool {
 	return false
 }
 
-func resolveAPIVersion(versions []metadata.SkillVersion, constraint string) *metadata.SkillVersion {
-	var candidates []metadata.SkillVersion
-	var deprecated []metadata.SkillVersion
-	for _, version := range versions {
-		if version.Yanked {
-			continue
-		}
-		if !(constraint == "" || constraint == "*" || constraint == "latest" || version.Version == constraint || apiCaretAllows(constraint, version.Version)) {
-			continue
-		}
-		if version.Deprecated {
-			deprecated = append(deprecated, version)
-		} else {
-			candidates = append(candidates, version)
-		}
-	}
-	if len(candidates) == 0 {
-		candidates = deprecated
-	}
-	if len(candidates) == 0 {
-		return nil
-	}
-	sort.Slice(candidates, func(i, j int) bool { return apiCompareVersion(candidates[i].Version, candidates[j].Version) > 0 })
-	return &candidates[0]
-}
-
-func apiCaretAllows(constraint, version string) bool {
-	if !strings.HasPrefix(constraint, "^") {
-		return false
-	}
-	base := strings.TrimPrefix(constraint, "^")
-	bp, vp := apiVersionParts(base), apiVersionParts(version)
-	return vp[0] == bp[0] && apiCompareVersion(version, base) >= 0
-}
-
 func apiCompareVersion(a, b string) int {
 	ap, bp := apiVersionParts(a), apiVersionParts(b)
 	for i := 0; i < 3; i++ {
