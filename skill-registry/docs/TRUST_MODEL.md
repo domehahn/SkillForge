@@ -63,7 +63,9 @@ Roles per namespace: `reader < publisher < maintainer < owner` (a chain) and `pr
 
 - publish, yank, deprecate, metadata: `publisher`/`maintainer`/`owner` as before (publishing now needs at least `publisher`).
 - promote (`POST .../promotions`), dist-tags, `unyank`, activation `approve` and `activate`: only `promoter` (or an administrator). No publishing role implies it, and a `promoter` cannot publish.
-- the identity that published a version can never promote, tag, approve or activate it, even if it is an administrator.
+- the identity that published a version can never promote, tag, approve, activate or unyank it, even if it is an administrator or was granted `promoter` after publishing (`403 SELF_PROMOTION_FORBIDDEN`).
+- every refused promotion decision (publisher of the version, or missing promoter role) is written to the audit log as `sod.denied` with `success = false`, actor, namespace, name, version and the decision.
+- administrator authority (namespace bypass, granting `promoter`, key administration, forensic reads, namespace verification) needs an administrator account **and** a credential with the `admin` scope; a `read`/`write` token or a read-only client certificate of an administrator account acts with its scopes and namespace roles only.
 - the `promoter` role can only be granted by an administrator.
 - an unclaimed namespace (no members) is readable but not writable. Publishing no longer makes the publisher the owner; an administrator adds members. Authentication is mandatory in every mode (see "Authentication modes"); promotion, key administration, forensic reads and evidence retrieval always need an authenticated identity.
 - `consumer` (outside the chain) is the least-privilege machine role for installers and admission clients: it may retrieve the evidence of the namespace's versions (see "Evidence retrieval") and nothing else. Reader, publisher, maintainer, owner and promoter also satisfy it; an unclaimed namespace has no consumers.
@@ -133,6 +135,33 @@ Promotion (`POST /artifacts/{kind}/{ns}/{name}/promotions`, `PUT /skills/.../dis
 Authentication is mandatory. `skill-registry` refuses to start with `auth.enabled: false` unless the explicit development switch `auth.insecure_loopback_dev: true` (env `SKILL_REGISTRY_AUTH_INSECURE_LOOPBACK_DEV`) is set AND `server.addr` names a loopback host (`127.0.0.1:8080`, `[::1]:8080`, `localhost:8080`; `:8080` is not loopback). The switch is refused in production mode and flagged by `admin production-check`. Defence in depth: in that mode every request must come from a loopback TCP peer without `X-Forwarded-For`/`Forwarded`/`X-Real-Ip`, and the anonymous actor holds only `read`/`write` (it can publish and yank on a developer's own machine; it cannot administer, delete, mint tokens, promote, register keys or read evidence).
 
 CI follows the same rule. The container smoke test and the Playwright E2E job run with real authentication and a per-run bootstrap administrator (`SKILL_REGISTRY_INITIAL_ADMIN_USER`/`_PASSWORD`; the specs read `SKILLFORGE_E2E_ADMIN_USER`/`_PASSWORD`). The smoke test also checks that the unconfigured image, and the dev switch on `0.0.0.0`, refuse to start. Only the cross-repository skpm contract job uses the loopback development switch, because skpm's test starts the binary itself on `127.0.0.1` and publishes anonymously.
+
+## Mutual TLS and scoped registry identities (ADP-E06-R007)
+
+Optional and off by default. `tls.client_auth` makes a verified client certificate the identity of every request:
+
+```yaml
+auth: {enabled: true}
+tls:
+  enabled: true                     # the registry terminates TLS itself
+  cert_file: /etc/skillforge/tls/server.pem
+  key_file: /etc/skillforge/tls/server.key
+  client_auth:
+    enabled: true
+    ca_file: /etc/skillforge/tls/client-ca.pem   # only these CAs issue client certificates; system roots are never used
+    identities:                                    # exact matches only, one matcher per identity
+      - {uri_san: "spiffe://adp/ns/adp/sa/skills-reader",    username: adp-reader,    scopes: [read]}
+      - {uri_san: "spiffe://adp/ns/adp/sa/skills-publisher", username: adp-publisher, scopes: [read, write]}
+      - {uri_san: "spiffe://adp/ns/adp/sa/skills-promoter",  username: adp-promoter,  scopes: [read, write]}
+      - {common_name: registry-admin,                       username: admin,         scopes: [read, write, admin, namespace:admin]}
+```
+
+- The listener uses `RequireAndVerifyClientCert` with the configured CA pool (TLS 1.2+). A missing certificate, a certificate from another CA, an expired or not yet valid certificate, or one without the `clientAuth` extended key usage fails the TLS handshake.
+- A verified certificate must map to exactly one identity whose `username` exists as a registry user, otherwise every request (health, public reads and login included) answers `403`. Namespace roles and the separation of duties apply to that principal exactly as for a token; what it publishes is recorded with its username, so the publisher of a version can never promote it with another certificate of the same principal.
+- The certificate's `scopes` bound what it can do (`read` only: no publish; no `admin`: no administrator authority even for an administrator account). A bearer token is optional; it must belong to the same principal (`401` otherwise) and only narrows the scopes (intersection). A token alone never replaces the certificate.
+- Configuration is refused at start-up without `tls.enabled` and `auth.enabled`, without a CA bundle that parses, or with empty, wildcard, duplicate or unknown-scope mappings. Env: `SKILL_REGISTRY_TLS_CLIENT_AUTH_ENABLED`, `SKILL_REGISTRY_TLS_CLIENT_CA_FILE`; the identity mapping is configuration file only and is reviewed like code.
+- With `client_auth` disabled, bearer authentication is unchanged.
+- Limits: no CRL/OCSP checking (revoke a certificate by removing its identity mapping or rotating the client CA, and keep certificates short-lived, e.g. cert-manager/SPIFFE issued); the registry must terminate TLS itself (a TLS-terminating proxy in front defeats it; use TLS passthrough); Kubernetes `httpGet` probes cannot present a client certificate, so use `exec`/`tcpSocket` probes or a probe client certificate mapped to a `read`-only identity; the web UI needs a client certificate in the browser.
 
 ## Trust anchors, delegation and key rotation
 

@@ -30,6 +30,27 @@ info:
     | `namespace:admin` | Manage namespace members |
     | `admin` | Full access including audit log |
 
+    Administrator authority (namespace bypass, granting `promoter`, key administration, forensic reads) needs an
+    administrator account AND a credential carrying the `admin` scope; a narrower token or certificate of an
+    administrator account does not elevate.
+
+    ## Mutual TLS (optional)
+
+    When the server is configured with `tls.client_auth.enabled`, every connection must present a client certificate
+    issued by the configured client CA (TLS 1.2+, clientAuth extended key usage, within its validity period); otherwise
+    the TLS handshake fails. The certificate is mapped by exact URI SAN or subject CN to an existing principal and the
+    scopes configured for it (for example separate read, publish and admin identities). Every request, including health
+    and public reads, needs a mapped certificate (`403` otherwise). A bearer token is then optional: it must belong to
+    the same principal (`401` otherwise) and can only narrow the certificate's scopes. Without `client_auth`, bearer
+    authentication applies as described above.
+
+    ## Separation of duties
+
+    The identity that published a version can never promote, tag, approve, activate or unyank it
+    (`403 SELF_PROMOTION_FORBIDDEN`), whatever roles it holds, administrators included. These decisions need the
+    `promoter` namespace role, which only an administrator grants. Every refusal is recorded in the audit log as
+    `sod.denied` (success=false).
+
 servers:
   - url: /api/v1
     description: Registry API v1
@@ -1496,6 +1517,9 @@ paths:
     post:
       tags: [Skills]
       summary: Un-yank version
+      description: |
+        Re-exposing a withdrawn version is a promotion decision: it needs the `promoter` role and is refused for the
+        identity that published the version (`403 SELF_PROMOTION_FORBIDDEN`, audited as `sod.denied`).
       operationId: unyankVersion
       security:
         - bearerAuth: [write]
@@ -1506,6 +1530,8 @@ paths:
       responses:
         "200":
           description: Un-yanked
+        "403":
+          description: Promoter role missing, or the caller published this version (SELF_PROMOTION_FORBIDDEN)
 
   /validate:
     post:
