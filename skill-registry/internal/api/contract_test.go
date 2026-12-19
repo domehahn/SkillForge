@@ -35,6 +35,14 @@ type testServer struct {
 
 func newTestServer(t *testing.T) *testServer {
 	t.Helper()
+	srv := httptest.NewServer(newTestRouter(t))
+	t.Cleanup(srv.Close)
+	return &testServer{Server: srv}
+}
+
+// newTestRouter builds the complete API router (real SQLite + filesystem storage, loopback dev auth).
+func newTestRouter(t *testing.T) chi.Router {
+	t.Helper()
 	tmpDir := t.TempDir()
 
 	repo, err := metadata.NewRepository(filepath.Join(tmpDir, "test.db"))
@@ -63,10 +71,7 @@ func newTestServer(t *testing.T) *testServer {
 	handler := api.NewHandler(reg, authenticator, nil, logger, cfg)
 	r := chi.NewRouter()
 	handler.RegisterRoutes(r)
-
-	srv := httptest.NewServer(r)
-	t.Cleanup(srv.Close)
-	return &testServer{Server: srv}
+	return r
 }
 
 func (ts *testServer) url(path string) string {
