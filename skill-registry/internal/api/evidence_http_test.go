@@ -30,6 +30,7 @@ func newEvidenceFixture(t *testing.T) *evidenceFixture {
 type accepted struct {
 	version string
 	digest  string // package digest, hex
+	tree    string // skillspec tree digest of the package
 	evRaw   []byte // exact evidence bytes submitted
 	evRef   string // evidence reference digest ("sha256:...")
 }
@@ -43,12 +44,12 @@ func (f *evidenceFixture) publish(t *testing.T, name, version string, signed boo
 		headers = provHeader(f.prov.Provenance(d))
 	}
 	f.a.expect(http.StatusCreated, "pub", "PUT", "/api/v1/skills/acme/"+name+"/versions/"+version, pkg, headers)
-	return accepted{version: version, digest: d}
+	return accepted{version: version, digest: d, tree: trusttest.TreeDigest(pkg)}
 }
 
 func (f *evidenceFixture) attest(t *testing.T, name string, ac accepted, age time.Duration) accepted {
 	t.Helper()
-	raw := trusttest.JSON(f.ev.Evidence(trusttest.PassingEvidence(ac.digest, name, ac.version, f.a.clock.Add(-age))))
+	raw := trusttest.JSON(f.ev.Evidence(withTree(trusttest.PassingEvidence(ac.digest, name, ac.version, f.a.clock.Add(-age)), ac.tree)))
 	out := f.a.expect(http.StatusOK, "pub", "PUT", "/api/v1/artifacts/skill/acme/"+name+"/versions/"+ac.version+"/attestations", raw, nil)
 	var o struct {
 		EvidenceDigest string `json:"evidence_digest"`
@@ -58,6 +59,12 @@ func (f *evidenceFixture) attest(t *testing.T, name string, ac accepted, age tim
 	}
 	ac.evRaw, ac.evRef = raw, o.EvidenceDigest
 	return ac
+}
+
+// withTree binds evidence options to a package tree (subject.tree_digest), as skil >= #131 emits it.
+func withTree(o trusttest.EvidenceOpts, tree string) trusttest.EvidenceOpts {
+	o.TreeDigest = tree
+	return o
 }
 
 func evPath(name, version, digest string) string {
@@ -211,7 +218,7 @@ func TestEvidence_AcceptedEvidenceIsNeverReplaced(t *testing.T) {
 		t.Fatalf("identical resubmission: %s", out)
 	}
 	// Newer evidence creates a NEW immutable reference and moves the pointer; the old reference is not rewritten.
-	second := f.attest(t, "ev-skill", accepted{version: "1.0.0", digest: first.digest}, time.Hour)
+	second := f.attest(t, "ev-skill", accepted{version: "1.0.0", digest: first.digest, tree: first.tree}, time.Hour)
 	if second.evRef == first.evRef {
 		t.Fatal("new evidence must have a new reference")
 	}
@@ -520,7 +527,7 @@ func TestKeyRotationOverlapWindow(t *testing.T) {
 
 	submit := func(name string, ac accepted, s *trusttest.Signer, wantCode int) {
 		t.Helper()
-		raw := trusttest.JSON(s.Evidence(trusttest.PassingEvidence(ac.digest, name, ac.version, a.clock.Add(-time.Hour))))
+		raw := trusttest.JSON(s.Evidence(withTree(trusttest.PassingEvidence(ac.digest, name, ac.version, a.clock.Add(-time.Hour)), ac.tree)))
 		a.expect(wantCode, "pub", "PUT", "/api/v1/artifacts/skill/acme/"+name+"/versions/"+ac.version+"/attestations", raw, nil)
 	}
 	// Inside the window the retired key still verifies NEW submissions, and so does its replacement.

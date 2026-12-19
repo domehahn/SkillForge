@@ -98,7 +98,7 @@ func TestActivationRequiresScanApprovalAndRejectsStaleReports(t *testing.T) {
 	if _, err := reg.RegisterTrustedKey(ctx, "demo", evKey.PubB64, "evidence", "", nil, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	prov, ev := sigKey.Provenance(result.Version.DigestSHA256), evKey.Evidence(trusttest.PassingEvidence(result.Version.DigestSHA256, "local-llm", "1.0.0", time.Now()))
+	prov, ev := sigKey.Provenance(result.Version.DigestSHA256), evKey.Evidence(passingFor(reg, result.Version.DigestSHA256, "local-llm", "1.0.0", time.Now()))
 	for _, env := range []trust.Envelope{prov, ev} {
 		env := env
 		if _, err := reg.SubmitSignedEvidence(ctx, "model-runtime", "demo", "local-llm", "1.0.0", &env, "ci"); err != nil {

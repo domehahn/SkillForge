@@ -180,12 +180,28 @@ func (r *Registry) SubmitSignedEvidence(ctx context.Context, kind, namespace, na
 		if err != nil {
 			return fail(fmt.Errorf("%w: %v", ErrSignatureRejected, err))
 		}
+		if err := r.policyFor(namespace).CheckPublishProvenance(provenanceFacts(res)); err != nil {
+			return fail(fmt.Errorf("%w: %v", ErrSignatureRejected, err))
+		}
 		if err := r.repo.ApplyProvenance(ctx, kind, namespace, name, version, res, now, raw, actor); err != nil {
 			return fail(err)
 		}
 		att.Type, att.SignerKeyID, out.Type, out.SignerKeyID = "provenance", res.KeyID, "provenance", res.KeyID
 	case trust.PayloadTypeEvidenceV1:
-		res, err := trust.VerifyEvidence(env, keys, trust.EvidenceSubject{DigestHex: v.DigestSHA256, Name: name, Version: version}, now)
+		subject := trust.EvidenceSubject{DigestHex: v.DigestSHA256, Name: name, Version: version, Namespace: namespace, Policy: r.policyFor(namespace)}
+		// The registry binds the evidence to the tree of the bytes it stores (skillspec tree digest). A package whose tree the spec refuses
+		// gets no evidence at all: no consumer could install it.
+		tree, err := r.storedTree(v)
+		if err != nil {
+			return fail(fmt.Errorf("%w: %v", ErrSignatureRejected, err))
+		}
+		subject.Tree = tree
+		if vt, err := r.repo.GetVersionTrust(ctx, kind, namespace, name, version); err != nil {
+			return nil, err
+		} else if vt != nil && v.SignatureStatus == trust.SigVerified {
+			subject.Provenance = &trust.ProvenanceFacts{SourceRepository: vt.SourceRepository, SourceCommit: vt.SourceCommit}
+		}
+		res, err := trust.VerifyEvidence(env, keys, subject, now)
 		if err != nil {
 			return fail(fmt.Errorf("%w: %v", ErrSignatureRejected, err))
 		}
@@ -209,6 +225,9 @@ func (r *Registry) SubmitSignedEvidence(ctx context.Context, kind, namespace, na
 	r.deliverWebhookEvent(ctx, namespace, "attestation.added", map[string]interface{}{
 		"type": out.Type, "kind": kind, "namespace": namespace, "name": name, "version": version, "actor": actor, "signer_key_id": out.SignerKeyID,
 		"evidence_digest": out.EvidenceDigest})
+	if out.ScanStatus == trust.ScanFailed {
+		r.relayAfter(ctx, actor)
+	}
 	return out, nil
 }
 
@@ -297,6 +316,7 @@ func (r *Registry) RevokeTrustedKey(ctx context.Context, namespace, keyID, reaso
 	}
 	_ = r.repo.LogAudit(ctx, &metadata.AuditLog{Action: "key.revoke", Namespace: namespace, Name: keyID, Actor: actor, Success: true,
 		Message: fmt.Sprintf("%s (signatures rejected=%d, scans rejected=%d)", reason, impact.SignaturesRejected, impact.ScansRejected)})
+	r.relayAfter(ctx, actor)
 	return impact, nil
 }
 

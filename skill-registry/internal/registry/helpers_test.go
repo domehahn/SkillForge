@@ -35,7 +35,7 @@ func newAttestor(t *testing.T, reg *Registry, namespace string) *attestor {
 func (a *attestor) attest(kind, name, version, digest string) {
 	a.t.Helper()
 	ctx := context.Background()
-	for _, env := range []trust.Envelope{a.prov.Provenance(digest), a.ev.Evidence(trusttest.PassingEvidence(digest, name, version, a.reg.now()))} {
+	for _, env := range []trust.Envelope{a.prov.Provenance(digest), a.ev.Evidence(passingFor(a.reg, digest, name, version, a.reg.now()))} {
 		env := env
 		if _, err := a.reg.SubmitSignedEvidence(ctx, kind, a.namespace, name, version, &env, "ci"); err != nil {
 			a.t.Fatalf("attest: %v", err)
@@ -43,4 +43,12 @@ func (a *attestor) attest(kind, name, version, digest string) {
 	}
 }
 
-var _ = time.Now
+// passingFor is trusttest.PassingEvidence bound to the tree of the STORED package (subject.tree_digest), as skil >= #131 emits it. A digest
+// the store does not hold (a wrong-subject test) gets no tree digest.
+func passingFor(reg *Registry, digest, name, version string, issued time.Time) trusttest.EvidenceOpts {
+	o := trusttest.PassingEvidence(digest, name, version, issued)
+	if data, err := reg.storage.Retrieve(digest); err == nil {
+		o.TreeDigest = trusttest.TreeDigest(data)
+	}
+	return o
+}

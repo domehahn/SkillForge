@@ -155,10 +155,37 @@ Time is the SkillForge server's clock (`registry.now`): key `not_after`, evidenc
 
 The UI is read-only with respect to trust: it shows `signature_status`, `scan_status` and the evidence reference exactly as the server derived them, and contains no call that sets a status (there never was an attestation write path in the UI). Its only trust-adjacent action is "Promote as latest", which calls the promoter-gated dist-tag endpoint and is refused by the server for versions without a verified signature and accepted evidence. Informational findings (`scan_results`) are labelled as such and never presented as a pass.
 
+## Tree binding, SBOM and curated namespaces (ADP-E06)
+
+The server reads the **tree of the stored package** itself (skillspec tree digest v1, `docs/tree-digest.md`; vendored in
+`internal/treedigest` with the shared golden vector `sha256:0dc5d8a2...45c8` and the 86 skillspec vectors). The stored bytes are re-hashed
+against the recorded digest first; a package whose tree the spec refuses (links, unsafe paths, case collisions, limits) gets no evidence.
+
+Security evidence is accepted only when:
+
+- `subject.tree_digest` is present and equal to the stored tree (evidence emitted before skil #131, without it, is refused);
+- a signed `skill` declaration (`skil.skill-declaration/v1`), if present, names the namespace the version is published in;
+- a signed `sbom` (`skil.skill-bom/v1`), if present, names the package digest and the tree digest and lists **exactly** the files of the stored tree with their sha256.
+
+`supply_chain.namespaces.<ns>: {curated: true, sources: [<exact https repository URL>, ...]}` marks a namespace as curated (imported third-party
+skills). A curated namespace additionally refuses (both publish paths, audited `publish.policy_refused`) any publish without verified provenance
+or with a provenance `source_repository` that is not listed or names no commit, and accepts evidence only with a declaration naming the namespace,
+a license, a BOM and a BOM `upstream` equal to the verified provenance repository and commit. The configuration is reviewed like code.
+
+## Revocation relay to the admission gate (ADP-E06)
+
+`supply_chain.revocation_relay: {skgate_url, token_env}` relays every withdrawn version (yanked, signature rejected because its signer was revoked,
+scan failed or scan evidence rejected) to skgate as a revocation for every environment (`POST /api/v1/revocations`, digest `sha256:<package
+digest>`). The relay runs after each yank, signer revocation and failed scan; a relay failure never undoes the withdrawal, it is audited
+(`revocation.relay`, success=false) and `skill-registry admin relay-revocations` reconciles (idempotent: digests the gate already revokes for every
+environment without expiry are not posted again). Lifting a gate revocation is a human decision at the gate: an unyank here never lifts it.
+The token is a skgate admin token read from the named environment variable; https only (http only on loopback).
+
 ## Known limits
 
 - Trust anchors are per namespace and administrator-registered; there is no global/offline root, no delegation chain and no transparency log.
-- skil emits evidence v1 (including subject.tree_digest, mirrored in the canonical digest) through `skil evidence emit` (skil #131); SkillForge reads the same envelope but not `checks`; it trusts the signer key, not the runner.
+- skil emits evidence v1 (including subject.tree_digest, mirrored in the canonical digest) through `skil evidence emit` (skil #131); SkillForge reads the same envelope, the signed declaration and BOM, but not `checks` and not `bom_digest` (both are covered by the DSSE signature); it trusts the signer key, not the runner.
+- A Verified Evaluation (skeval) has no registry transport yet; SkillForge does not store or serve it (skpm reads it from its evidence source).
 - The unauthenticated mode exists for loopback development only (see above).
 - Time is the server clock (see "Trusted time and ordering"); there is no trusted timestamping of signatures.
 - The evidence triggers are SQLite-only; on PostgreSQL immutability rests on the code paths (no UPDATE/DELETE of envelopes exists), the digest re-check on read and database permissions (grant the application role INSERT/SELECT and UPDATE on `status` columns only).
