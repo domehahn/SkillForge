@@ -157,3 +157,19 @@ func hasScopes(userScopes, requiredScopes []string) bool {
 	}
 	return true
 }
+
+// IsAdmin reports whether the request acts with administrator authority: the principal has the administrator role
+// AND the credential it presented carries the "admin" scope. A narrowly scoped credential (a read-only or publish-only
+// token or client certificate) of an administrator account never elevates to administrator.
+func IsAdmin(ctx context.Context) bool {
+	user := UserFromContext(ctx)
+	if user == nil || user.Role != "admin" {
+		return false
+	}
+	for _, s := range ScopesFromContext(ctx) {
+		if s == "admin" {
+			return true
+		}
+	}
+	return false
+}

@@ -514,7 +514,7 @@ func (h *Handler) governVersion(w http.ResponseWriter, r *http.Request, action s
 		err = h.registry.UnyankVersion(r.Context(), namespace, name, version, actor)
 	}
 	if err != nil {
-		WriteError(w, http.StatusBadRequest, "GOVERNANCE_FAILED", err.Error())
+		writeTrustError(w, err, "GOVERNANCE_FAILED")
 		return
 	}
 	h.logAudit(r, actor, "skill."+action, namespace+"/"+name+"@"+version)

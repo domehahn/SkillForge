@@ -157,8 +157,8 @@ func (r *Registry) activationAdmission(ctx context.Context, kind, namespace, nam
 	if err != nil {
 		return err
 	}
-	if actor == v.CreatedBy {
-		return fmt.Errorf("%w: %s published this version", ErrSelfPromotion, actor)
+	if err := r.RefuseSelfPromotion(ctx, "activation", kind, namespace, name, v.Version, v.CreatedBy, actor); err != nil {
+		return err
 	}
 	if v.ValidationStatus != "valid" {
 		return fmt.Errorf("artifact validation status %q does not permit activation", v.ValidationStatus)

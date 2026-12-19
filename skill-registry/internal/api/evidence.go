@@ -24,7 +24,7 @@ func (h *Handler) requireConsumer(w http.ResponseWriter, r *http.Request, namesp
 		WriteError(w, http.StatusUnauthorized, "UNAUTHORIZED", "An authenticated token is required to retrieve evidence")
 		return false
 	}
-	if user.Role == "admin" {
+	if auth.IsAdmin(r.Context()) {
 		return true
 	}
 	allowed, err := h.registry.AuthorizeNamespace(r.Context(), namespace, auth.ActorFromContext(r.Context()), "consumer")

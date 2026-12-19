@@ -467,8 +467,8 @@ func (r *Registry) SetDistTag(ctx context.Context, namespace, name, tag, version
 	if av == nil {
 		return fmt.Errorf("version not found")
 	}
-	if actor == av.CreatedBy {
-		return fmt.Errorf("%w: %s published this version", ErrSelfPromotion, actor)
+	if err := r.RefuseSelfPromotion(ctx, "dist-tag", metadata.ArtifactKindSkill, namespace, name, version, av.CreatedBy, actor); err != nil {
+		return err
 	}
 	if av.SignatureStatus != trust.SigVerified {
 		return fmt.Errorf("tagging requires a server-verified signature (status is %q)", av.SignatureStatus)
@@ -532,7 +532,12 @@ func (r *Registry) YankVersion(ctx context.Context, namespace, name, version, re
 }
 
 func (r *Registry) UnyankVersion(ctx context.Context, namespace, name, version, actor string) error {
-	if _, err := r.GetVersion(ctx, namespace, name, version); err != nil {
+	sv, err := r.GetVersion(ctx, namespace, name, version)
+	if err != nil {
+		return err
+	}
+	// Re-exposing a withdrawn version is a promotion decision: never by the identity that published it.
+	if err := r.RefuseSelfPromotion(ctx, "unyank", metadata.ArtifactKindSkill, namespace, name, sv.Version, sv.CreatedBy, actor); err != nil {
 		return err
 	}
 	if err := r.repo.UnyankVersion(ctx, namespace, name, version, actor); err != nil {
