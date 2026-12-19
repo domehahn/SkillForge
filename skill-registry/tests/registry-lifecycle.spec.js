@@ -1,8 +1,14 @@
 import { expect, test } from '@playwright/test'
 import crypto from 'node:crypto'
 import zlib from 'node:zlib'
+import fs from 'node:fs'
+import path from 'node:path'
 
 const baseURL = process.env.SKILLFORGE_E2E_BASE_URL || 'http://localhost:8082'
+// Credentials of the administrator the server was bootstrapped with (SKILL_REGISTRY_INITIAL_ADMIN_USER/_PASSWORD).
+// CI generates a random password per run; the defaults only match the local docker-compose dev setup.
+const adminUser = process.env.SKILLFORGE_E2E_ADMIN_USER || 'admin'
+const adminPassword = process.env.SKILLFORGE_E2E_ADMIN_PASSWORD || 'changeme'
 
 function tarHeader(name, size) {
   const header = Buffer.alloc(512, 0)
@@ -183,7 +189,7 @@ async function authHeaders(request) {
   }
 
   const login = await json(await request.post(`${baseURL}/api/v1/auth/login`, {
-    data: { username: 'admin', password: 'changeme' },
+    data: { username: adminUser, password: adminPassword },
   }), 'login')
   return {
     headers: { Authorization: `Bearer ${login.token}` },
@@ -215,7 +221,8 @@ test('registry lifecycle: publish, download, update metadata, tag, comment, coll
 
     const detail = await json(await request.get(`${baseURL}/api/v1/artifacts/${kind}/${namespace}/${name}`), `${kind} detail`)
     expect(detail.artifact.latest_version).toBe(version)
-    expect(detail.dist_tags.latest).toBe(version)
+    // Tags never move at publish and never point at an unverified version (server-verified trust model).
+    expect(detail.dist_tags?.latest).toBeUndefined()
 
     const download = await ok(await request.get(
       `${baseURL}/api/v1/artifacts/${kind}/${namespace}/${name}/versions/${version}/download`,
@@ -236,26 +243,39 @@ test('registry lifecycle: publish, download, update metadata, tag, comment, coll
     expect(patched.artifact.description).toBe(updatedDescription)
     expect(patched.artifact.tags).toContain('updated')
 
-    await json(await request.post(`${baseURL}/api/v1/artifacts/${kind}/${namespace}/${name}/promotions`, {
+    // Separation of duties: the publisher of a version can never promote it (and an unsigned version is not
+    // promotable by anyone).
+    const promote = await request.post(`${baseURL}/api/v1/artifacts/${kind}/${namespace}/${name}/promotions`, {
       headers,
       data: { version, channel: 'beta' },
-    }), `${kind} promote`)
+    })
+    expect(promote.status(), `${kind} self-promotion`).toBe(403)
+    expect((await promote.json()).code).toBe('SELF_PROMOTION_FORBIDDEN')
     const promotions = await json(await request.get(`${baseURL}/api/v1/artifacts/${kind}/${namespace}/${name}/promotions`), `${kind} promotions`)
-    expect(promotions.promotions.some(p => p.channel === 'beta' && p.version === version)).toBeTruthy()
+    expect((promotions.promotions || []).some(p => p.version === version)).toBeFalsy()
 
     await json(await request.patch(`${baseURL}/api/v1/artifacts/${kind}/${namespace}/${name}/versions/${version}`, {
       headers,
       data: { release_notes: `Release notes for ${kind}` },
     }), `${kind} release notes`)
 
-    await json(await request.post(`${baseURL}/api/v1/artifacts/${kind}/${namespace}/${name}/versions/${version}/attestations`, {
+    // An unsigned, client-supplied attestation is recorded as unverified and never changes the server-derived status.
+    const attestation = await json(await request.post(`${baseURL}/api/v1/artifacts/${kind}/${namespace}/${name}/versions/${version}/attestations`, {
       headers,
       data: { type: 'provenance', digest: `sha256:${published.version.digest_sha256}`, predicate: { e2e: true, kind } },
     }), `${kind} attestation`)
+    expect(attestation.verified).toBe(false)
     const attestations = await json(await request.get(
       `${baseURL}/api/v1/artifacts/${kind}/${namespace}/${name}/versions/${version}/attestations`,
     ), `${kind} attestations`)
-    expect(attestations.attestations.some(a => a.type === 'provenance')).toBeTruthy()
+    expect(attestations.attestations.some(a => a.type === 'provenance' && a.verified === false)).toBeTruthy()
+    const versionView = await json(await request.get(`${baseURL}/api/v1/artifacts/${kind}/${namespace}/${name}/versions/${version}`), `${kind} version`)
+    expect(versionView.signature_status).toBe('unsigned')
+    const wrongDigest = await request.post(`${baseURL}/api/v1/artifacts/${kind}/${namespace}/${name}/versions/${version}/attestations`, {
+      headers,
+      data: { type: 'provenance', digest: `sha256:${'0'.repeat(64)}`, predicate: { e2e: true } },
+    })
+    expect(wrongDigest.status(), `${kind} attestation for another digest`).toBe(400)
   }
 
   const promptName = `prompt-${stamp}`
@@ -310,10 +330,11 @@ test('registry lifecycle: publish, download, update metadata, tag, comment, coll
   }), 'legacy publish')
   expect(legacyPublish.sha256).toMatch(/^[a-f0-9]{64}$/)
 
-  await json(await request.put(`${baseURL}/api/v1/skills/${namespace}/${legacyName}/dist-tags/stable`, {
+  const distTag = await request.put(`${baseURL}/api/v1/skills/${namespace}/${legacyName}/dist-tags/stable`, {
     headers,
     data: { version: '1.0.0' },
-  }), 'legacy dist tag')
+  })
+  expect(distTag.status(), 'legacy self-tagging').toBe(403)
   await json(await request.post(`${baseURL}/api/v1/skills/${namespace}/${legacyName}/versions/1.0.0/yank`, {
     headers,
     data: { reason: 'Lifecycle yank check' },
@@ -332,4 +353,52 @@ test('registry lifecycle: publish, download, update metadata, tag, comment, coll
   await json(await request.delete(`${baseURL}/api/v1/skills/${namespace}/${legacyName}/versions/1.0.0`, { headers }), 'legacy delete')
   const deletedDownload = await request.get(`${baseURL}/api/v1/skills/${namespace}/${legacyName}/versions/1.0.0/download`)
   expect(deletedDownload.status()).toBe(404)
+})
+
+// Signed publish with provenance generated by the real skil toolchain (internal/trust/testdata/skil, see its README):
+// the server derives signature_status from the DSSE envelope verified against an administrator-registered key, refuses
+// bytes the provenance does not bind, and resolves nothing until accepted scan evidence exists.
+test('trust: signed provenance is verified server-side, tampered bytes are refused, resolution is policy-bound', async ({ request }) => {
+  const fixtures = path.join(__dirname, '..', 'internal', 'trust', 'testdata', 'skil')
+  const read = (n) => fs.readFileSync(path.join(fixtures, n))
+  const tgzBytes = read('demo-skill.tgz')
+  const provenance = read('provenance.json').toString('base64')
+  const { headers } = await authHeaders(request)
+  const base = `${baseURL}/api/v1/artifacts/skill/acme/demo-skill`
+
+  const key = await request.post(`${baseURL}/api/v1/namespaces/acme/keys`, {
+    headers,
+    data: { public_key: read('provenance-public-key.b64').toString().trim(), usage: 'provenance' },
+  })
+  // 409 only when a retry of this test already registered the key on the same server.
+  expect([201, 409], `register key: ${await key.text()}`).toContain(key.status())
+
+  // A retry of this test on the same server finds the version already stored; versions are immutable (409).
+  const alreadyStored = (await request.get(`${base}/versions/1.0.0`)).ok()
+  const tampered = await request.put(`${base}/versions/1.0.0`, {
+    headers: { ...headers, 'Content-Type': 'application/gzip', 'X-SkillForge-Provenance': provenance },
+    data: Buffer.concat([tgzBytes, Buffer.from([0])]),
+  })
+  expect(tampered.status(), 'tampered package').toBe(alreadyStored ? 409 : 422)
+
+  const published = await request.put(`${base}/versions/1.0.0`, {
+    headers: { ...headers, 'Content-Type': 'application/gzip', 'X-SkillForge-Provenance': provenance },
+    data: tgzBytes,
+  })
+  expect(published.status(), `signed publish: ${await published.text()}`).toBe(alreadyStored ? 409 : 201)
+
+  const version = await json(await request.get(`${base}/versions/1.0.0`), 'signed version')
+  expect(version.signature_status).toBe('verified')
+  expect(version.scan_status).toBe('pending')
+  expect(version.digest_sha256).toBe(crypto.createHash('sha256').update(tgzBytes).digest('hex'))
+
+  const evidence = await json(await request.get(`${base}/versions/1.0.0/evidence`, { headers }), 'evidence listing')
+  expect(evidence.current.provenance.payload_type).toBe('application/vnd.in-toto+json')
+
+  const resolved = await request.get(`${base}/resolve`)
+  expect(resolved.status(), 'resolve without accepted scan evidence').toBe(404)
+  expect((await resolved.json()).code).toBe('NO_ELIGIBLE_VERSION')
+
+  const download = await ok(await request.get(`${base}/versions/1.0.0/download`), 'signed download')
+  expect(Buffer.from(await download.body()).equals(tgzBytes)).toBeTruthy()
 })

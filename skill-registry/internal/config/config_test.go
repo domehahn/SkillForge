@@ -559,3 +559,42 @@ func TestValidate_AuthenticationIsMandatoryUnlessExplicitLoopbackDev(t *testing.
 		t.Error("production readiness must flag insecure_loopback_dev")
 	}
 }
+
+// The environments the CI jobs and the container image start the server with, resolved through Load exactly as the
+// binary does: anonymous mode never starts on a non-loopback address, whatever the environment asks for.
+func TestLoad_EnvironmentCannotOpenAnonymousModeBeyondLoopback(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "absent.yaml")
+	cases := []struct {
+		name    string
+		env     map[string]string
+		wantErr string
+	}{
+		{"image default", map[string]string{"SKILL_REGISTRY_ADDR": ":8080"}, "auth.enabled must be true"},
+		{"auth explicitly disabled", map[string]string{"SKILL_REGISTRY_ADDR": ":8080", "SKILL_REGISTRY_AUTH_ENABLED": "false"}, "auth.enabled must be true"},
+		{"dev switch on all interfaces", map[string]string{"SKILL_REGISTRY_ADDR": "0.0.0.0:8080", "SKILL_REGISTRY_AUTH_INSECURE_LOOPBACK_DEV": "true"}, "loopback host"},
+		{"dev switch in production", map[string]string{"SKILL_REGISTRY_ADDR": "127.0.0.1:8080", "SKILL_REGISTRY_AUTH_INSECURE_LOOPBACK_DEV": "true", "SKILL_REGISTRY_PRODUCTION_MODE": "true"}, "production mode"},
+		{"dev switch on loopback (skpm contract test)", map[string]string{"SKILL_REGISTRY_ADDR": "127.0.0.1:34567", "SKILL_REGISTRY_AUTH_INSECURE_LOOPBACK_DEV": "true"}, ""},
+		{"real auth on all interfaces (docker smoke)", map[string]string{"SKILL_REGISTRY_ADDR": ":8080", "SKILL_REGISTRY_AUTH_ENABLED": "true"}, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			for k, v := range c.env {
+				t.Setenv(k, v)
+			}
+			cfg, err := Load(missing)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = cfg.Validate()
+			if c.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected to start: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), c.wantErr) {
+				t.Fatalf("want error containing %q, got %v", c.wantErr, err)
+			}
+		})
+	}
+}

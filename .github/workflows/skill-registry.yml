@@ -70,16 +70,52 @@ jobs:
             .
 
       - name: Smoke test
+        # Real authentication, never the anonymous mode: inside the container the server listens on 0.0.0.0, which
+        # the loopback-only dev switch (auth.insecure_loopback_dev) refuses by design. The smoke test bootstraps a
+        # throwaway admin, proves login works and that anonymous writes are refused, and proves the image's
+        # unconfigured default still fails closed.
         run: |
+          set -euo pipefail
+          ADMIN_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$ADMIN_PASSWORD"
           docker run --rm -d \
             --name skill-registry-ci \
             -p 18080:8080 \
-            -e SKILL_REGISTRY_AUTH_ENABLED=false \
+            -e SKILL_REGISTRY_AUTH_ENABLED=true \
+            -e SKILL_REGISTRY_INITIAL_ADMIN_USER=ci-admin \
+            -e SKILL_REGISTRY_INITIAL_ADMIN_PASSWORD="$ADMIN_PASSWORD" \
             skill-registry:ci
-          sleep 3
+          trap 'docker logs skill-registry-ci || true; docker stop skill-registry-ci >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            curl --silent --fail http://localhost:18080/healthz >/dev/null && break
+            sleep 1
+          done
           curl --fail http://localhost:18080/healthz
           curl --fail http://localhost:18080/readyz
+          curl --fail --silent http://localhost:18080/api/v1/capabilities | grep -q '"auth_enabled":true'
+          code=$(curl --silent --output /dev/null --write-out '%{http_code}' -X PUT \
+            --data-binary 'x' -H 'Content-Type: application/gzip' \
+            http://localhost:18080/api/v1/skills/smoke/anon/versions/1.0.0)
+          test "$code" = 401 || { echo "anonymous publish returned $code, expected 401"; exit 1; }
+          curl --fail --silent -H 'Content-Type: application/json' \
+            -d "{\"username\":\"ci-admin\",\"password\":\"$ADMIN_PASSWORD\"}" \
+            http://localhost:18080/api/v1/auth/login | grep -q '"token"'
           docker stop skill-registry-ci
+          trap - EXIT
+
+      - name: Unconfigured image fails closed
+        run: |
+          set -euo pipefail
+          # Without any auth configuration the server must refuse to start (auth.enabled defaults to false and
+          # the loopback dev switch is not permitted on 0.0.0.0).
+          if out=$(timeout 30 docker run --rm skill-registry:ci 2>&1); then
+            echo "the unconfigured image started: $out"; exit 1
+          fi
+          echo "$out" | grep -q 'auth.enabled must be true'
+          if out=$(timeout 30 docker run --rm -e SKILL_REGISTRY_AUTH_INSECURE_LOOPBACK_DEV=true skill-registry:ci 2>&1); then
+            echo "insecure dev mode started on 0.0.0.0: $out"; exit 1
+          fi
+          echo "$out" | grep -q 'requires server.addr to name a loopback host'
 
       - name: Scan image for vulnerabilities
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
