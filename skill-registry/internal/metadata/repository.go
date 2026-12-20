@@ -814,19 +814,11 @@ func (r *Repository) DeleteVersion(ctx context.Context, namespace, name, version
 		return fmt.Errorf("version not found")
 	}
 
-	var latest sql.NullString
-	if err := tx.QueryRowContext(ctx, `
-		SELECT version FROM skill_versions
-		WHERE skill_id = ? AND yanked = 0
-		ORDER BY created_at DESC
-		LIMIT 1
-	`, skillID).Scan(&latest); err != nil && err != sql.ErrNoRows {
+	remaining, err := queryStrings(ctx, tx, `SELECT version FROM skill_versions WHERE skill_id = ? AND yanked = 0`, skillID)
+	if err != nil {
 		return err
 	}
-	nextLatest := ""
-	if latest.Valid {
-		nextLatest = latest.String
-	}
+	nextLatest := HighestStable(remaining)
 	if _, err := tx.ExecContext(ctx, `UPDATE skills SET latest_version = ?, updated_at = ? WHERE id = ?`, nextLatest, time.Now(), skillID); err != nil {
 		return err
 	}

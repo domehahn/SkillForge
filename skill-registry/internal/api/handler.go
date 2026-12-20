@@ -564,11 +564,13 @@ func (h *Handler) GetSkill(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if latest == "" && skill.LatestVersion != "" {
+		var candidates []string
 		for i, v := range versions {
-			if !apiVersions[i].Yanked && (latest == "" || apiCompareVersion(v.Version, latest) > 0) {
-				latest = v.Version
+			if !apiVersions[i].Yanked {
+				candidates = append(candidates, v.Version)
 			}
 		}
+		latest = metadata.HighestStable(candidates) // never a pre-release, by SemVer 2.0.0 precedence
 	}
 	type skillDetailsResponse struct {
 		registryapi.SkillInfoResponse
@@ -1039,50 +1041,6 @@ func contains(slice []string, item string) bool {
 		}
 	}
 	return false
-}
-
-func apiCompareVersion(a, b string) int {
-	ap, bp := apiVersionParts(a), apiVersionParts(b)
-	for i := 0; i < 3; i++ {
-		if ap[i] > bp[i] {
-			return 1
-		}
-		if ap[i] < bp[i] {
-			return -1
-		}
-	}
-	// Same numeric parts — pre-release has lower precedence than release (semver §9).
-	aPre, bPre := apiPreRelease(a), apiPreRelease(b)
-	switch {
-	case aPre == "" && bPre == "":
-		return 0
-	case aPre == "" && bPre != "":
-		return 1 // release > pre-release
-	case aPre != "" && bPre == "":
-		return -1 // pre-release < release
-	default:
-		return strings.Compare(aPre, bPre)
-	}
-}
-
-func apiPreRelease(v string) string {
-	base := strings.Split(v, "+")[0]
-	parts := strings.SplitN(base, "-", 2)
-	if len(parts) == 2 {
-		return parts[1]
-	}
-	return ""
-}
-
-func apiVersionParts(v string) [3]int {
-	base := strings.Split(strings.Split(v, "+")[0], "-")[0]
-	parts := strings.Split(base, ".")
-	var out [3]int
-	for i := 0; i < len(parts) && i < 3; i++ {
-		n, _ := strconv.Atoi(parts[i])
-		out[i] = n
-	}
-	return out
 }
 
 func (h *Handler) downloadURL(r *http.Request, namespace, name, version string) string {
