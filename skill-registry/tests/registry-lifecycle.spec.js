@@ -335,20 +335,25 @@ test('registry lifecycle: publish, download, update metadata, tag, comment, coll
     data: { version: '1.0.0' },
   })
   expect(distTag.status(), 'legacy self-tagging').toBe(403)
-  await json(await request.post(`${baseURL}/api/v1/skills/${namespace}/${legacyName}/versions/1.0.0/yank`, {
-    headers,
-    data: { reason: 'Lifecycle yank check' },
-  }), 'legacy yank')
-  await json(await request.post(`${baseURL}/api/v1/skills/${namespace}/${legacyName}/versions/1.0.0/unyank`, { headers }), 'legacy unyank')
-  await json(await request.post(`${baseURL}/api/v1/skills/${namespace}/${legacyName}/versions/1.0.0/deprecate`, {
-    headers,
-    data: { reason: 'Lifecycle deprecation check' },
-  }), 'legacy deprecate')
-
   const legacyDownload = await ok(await request.get(
     `${baseURL}/api/v1/skills/${namespace}/${legacyName}/versions/1.0.0/download`,
   ), 'legacy download')
   expect(Buffer.from(await legacyDownload.body()).equals(legacyPkg)).toBeTruthy()
+
+  await json(await request.post(`${baseURL}/api/v1/skills/${namespace}/${legacyName}/versions/1.0.0/yank`, {
+    headers,
+    data: { reason: 'Lifecycle yank check' },
+  }), 'legacy yank')
+  // Separation of duties: re-exposing a withdrawn version is a promotion decision, so its publisher cannot unyank it.
+  const selfUnyank = await request.post(`${baseURL}/api/v1/skills/${namespace}/${legacyName}/versions/1.0.0/unyank`, { headers })
+  expect(selfUnyank.status(), 'legacy self-unyank').toBe(403)
+  expect((await selfUnyank.json()).code).toBe('SELF_PROMOTION_FORBIDDEN')
+  const yankedDownload = await request.get(`${baseURL}/api/v1/skills/${namespace}/${legacyName}/versions/1.0.0/download`)
+  expect(yankedDownload.ok(), 'a yanked version stays withdrawn after the refused unyank').toBeFalsy()
+  await json(await request.post(`${baseURL}/api/v1/skills/${namespace}/${legacyName}/versions/1.0.0/deprecate`, {
+    headers,
+    data: { reason: 'Lifecycle deprecation check' },
+  }), 'legacy deprecate')
 
   await json(await request.delete(`${baseURL}/api/v1/skills/${namespace}/${legacyName}/versions/1.0.0`, { headers }), 'legacy delete')
   const deletedDownload = await request.get(`${baseURL}/api/v1/skills/${namespace}/${legacyName}/versions/1.0.0/download`)
