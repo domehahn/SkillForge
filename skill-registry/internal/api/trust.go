@@ -21,16 +21,15 @@ const ProvenanceHeader = "X-SkillForge-Provenance"
 // requireAdmin demands an authenticated administrator. It fails closed when
 // authentication is disabled: there is no identity to hold accountable.
 func (h *Handler) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
-	if user := auth.UserFromContext(r.Context()); user != nil && user.Role == "admin" {
+	if auth.IsAdmin(r.Context()) {
 		return true
 	}
-	WriteError(w, http.StatusForbidden, "FORBIDDEN", "Administrator role required")
+	WriteError(w, http.StatusForbidden, "FORBIDDEN", "Administrator role and an admin-scoped credential required")
 	return false
 }
 
 func isAdmin(r *http.Request) bool {
-	user := auth.UserFromContext(r.Context())
-	return user != nil && user.Role == "admin"
+	return auth.IsAdmin(r.Context())
 }
 
 // requirePromoter demands the promoter role (or an administrator). Publishing
@@ -40,6 +39,7 @@ func (h *Handler) requirePromoter(w http.ResponseWriter, r *http.Request, namesp
 		return true
 	}
 	if auth.UserFromContext(r.Context()) == nil {
+		h.registry.AuditPromotionRoleDenied(r.Context(), r.Method, namespace, r.URL.Path, auth.ActorFromContext(r.Context()))
 		WriteError(w, http.StatusForbidden, "FORBIDDEN", "Authenticated promoter role required")
 		return false
 	}
@@ -49,6 +49,7 @@ func (h *Handler) requirePromoter(w http.ResponseWriter, r *http.Request, namesp
 		return false
 	}
 	if !allowed {
+		h.registry.AuditPromotionRoleDenied(r.Context(), r.Method, namespace, r.URL.Path, auth.ActorFromContext(r.Context()))
 		WriteError(w, http.StatusForbidden, "FORBIDDEN", "Promoter role required")
 		return false
 	}

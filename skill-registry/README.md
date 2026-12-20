@@ -244,7 +244,7 @@ POST /api/v1/skills/{namespace}/{name}/versions/{version}/yank
 POST /api/v1/skills/{namespace}/{name}/versions/{version}/unyank
 ```
 
-The generic Artifact API also supports `skill`, `agent`, `flow`, `prompt`, `tool`, and `bundle` artifacts with dependency graphs, lockfiles, promotions, namespace ACLs, webhooks, attestations, and OCI descriptors. See [docs/ARTIFACTS.md](docs/ARTIFACTS.md). Signature and scan statuses are server-derived from verified signed evidence; roles, keys and state machines are described in [docs/TRUST_MODEL.md](docs/TRUST_MODEL.md).
+The generic Artifact API also supports `skill`, `agent`, `flow`, `prompt`, `tool`, and `bundle` artifacts with dependency graphs, lockfiles, promotions, namespace ACLs, webhooks, attestations, and OCI descriptors. See [docs/ARTIFACTS.md](docs/ARTIFACTS.md). Signature and scan statuses are server-derived from verified signed evidence; roles, keys and state machines are described in [docs/TRUST_MODEL.md](docs/TRUST_MODEL.md), including separation of duties (the publisher of a version never promotes it) and optional mutual TLS with certificate-mapped read/publish/admin identities (`tls.client_auth`).
 
 ## Security Posture
 

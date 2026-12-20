@@ -285,8 +285,8 @@ func (r *Registry) PromoteArtifact(ctx context.Context, kind, namespace, name, v
 	if v == nil {
 		return fmt.Errorf("artifact version not found")
 	}
-	if actor == v.CreatedBy {
-		return fmt.Errorf("%w: %s published this version", ErrSelfPromotion, actor)
+	if err := r.RefuseSelfPromotion(ctx, "promote", kind, namespace, name, version, v.CreatedBy, actor); err != nil {
+		return err
 	}
 	if v.SignatureStatus != trust.SigVerified {
 		return fmt.Errorf("promotion requires a server-verified signature (status is %q)", v.SignatureStatus)

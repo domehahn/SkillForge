@@ -492,8 +492,7 @@ func (h *Handler) requireNamespaceRole(w http.ResponseWriter, r *http.Request, n
 	if role == "promoter" {
 		return h.requirePromoter(w, r, namespace)
 	}
-	user := auth.UserFromContext(r.Context())
-	if user != nil && user.Role == "admin" {
+	if auth.IsAdmin(r.Context()) {
 		return true
 	}
 	if !h.config.Auth.Enabled {
@@ -512,8 +511,7 @@ func (h *Handler) requireNamespaceRole(w http.ResponseWriter, r *http.Request, n
 }
 
 func (h *Handler) hasNamespaceRole(r *http.Request, namespace, role string) bool {
-	user := auth.UserFromContext(r.Context())
-	if user != nil && user.Role == "admin" {
+	if auth.IsAdmin(r.Context()) {
 		return true
 	}
 	if role == "promoter" {
@@ -555,7 +553,6 @@ func (h *Handler) PatchNamespace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor := auth.ActorFromContext(r.Context())
-	user := auth.UserFromContext(r.Context())
 	var body struct {
 		Bio         *string `json:"bio"`
 		Verified    *bool   `json:"verified"`
@@ -578,7 +575,7 @@ func (h *Handler) PatchNamespace(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if body.Verified != nil {
-		if user == nil || user.Role != "admin" {
+		if !auth.IsAdmin(r.Context()) {
 			WriteError(w, http.StatusForbidden, "FORBIDDEN", "Only admins can set namespace verification")
 			return
 		}

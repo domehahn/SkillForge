@@ -62,6 +62,14 @@ security:
 
 tls:
   enabled: false # Handled by ingress/reverse proxy (TLS termination) with X-Forwarded-For trusted_proxies configured above
+  # Mutual TLS with scoped machine identities (docs/TRUST_MODEL.md, "Mutual TLS"): requires enabled: true here
+  # (terminate TLS in the registry, TLS passthrough at the ingress) and auth.enabled: true.
+  # client_auth:
+  #   enabled: true
+  #   ca_file: /etc/skillforge/tls/client-ca.pem
+  #   identities:
+  #     - {uri_san: "spiffe://example/ns/ci/sa/skills-reader", username: ci-reader, scopes: [read]}
+  #     - {uri_san: "spiffe://example/ns/ci/sa/skills-publisher", username: ci-publisher, scopes: [read, write]}
 
 backup:
   enabled: true
