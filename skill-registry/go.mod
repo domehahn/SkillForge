@@ -3,7 +3,7 @@ module github.com/skillforge/skill-registry
 go 1.27.5
 
 require (
-	github.com/domehahn/sklib v0.3.1-0.20261220213618-ef1a572a474b
+	github.com/domehahn/sklib v0.3.1-0.20261220215018-391bc23bd4a9
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/lib/pq v1.12.3
 	github.com/mattn/go-sqlite3 v1.14.53
@@ -21,6 +21,7 @@ require (
 	github.com/klauspost/compress v1.20.2 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.0 // indirect
 	github.com/klauspost/crc32 v1.3.0 // indirect
+	github.com/kr/pretty v0.3.1 // indirect
 	github.com/minio/crc64nvme v1.1.1 // indirect
 	github.com/minio/md5-simd v1.1.2 // indirect
 	github.com/philhofer/fwd v1.2.0 // indirect
