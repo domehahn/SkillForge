@@ -92,3 +92,26 @@ func TestTheLatestTagNeverNamesAPreRelease(t *testing.T) {
 		t.Fatalf("another channel may name a pre-release: %v", err)
 	}
 }
+
+// A pre-release skill package passes the publish profile (sklib accepts SemVer pre-releases in manifest.json) and is reachable by its exact
+// version, while the skill's latest hint stays on the highest stable version (regression: v0.3.0 refused every pre-release at publish).
+func TestPreReleaseSkillPassesThePublishProfileAndLatestStaysStable(t *testing.T) {
+	reg, cleanup := setupTestRegistry(t)
+	defer cleanup()
+	ctx := context.Background()
+	for _, v := range []string{"1.0.0", "1.1.0-rc.1"} {
+		if _, err := reg.Publish(ctx, "test", "hello-skill", v, createTestPackageVersion(t, v), "tgz", PublishOptions{CreatedBy: "test-user"}); err != nil {
+			t.Fatalf("publish %s: %v", v, err)
+		}
+	}
+	skill, err := reg.repo.GetSkill(ctx, "test", "hello-skill")
+	if err != nil || skill == nil {
+		t.Fatalf("skill: %v", err)
+	}
+	if skill.LatestVersion != "1.0.0" {
+		t.Fatalf("latest hint = %q, want the highest stable 1.0.0", skill.LatestVersion)
+	}
+	if v, err := reg.repo.GetVersion(ctx, "test", "hello-skill", "1.1.0-rc.1"); err != nil || v == nil {
+		t.Fatalf("the exact pre-release version must be stored and reachable: %v", err)
+	}
+}
