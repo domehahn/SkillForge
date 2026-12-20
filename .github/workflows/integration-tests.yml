@@ -61,32 +61,46 @@ jobs:
 
       - name: Start skill-registry server
         working-directory: skill-registry
+        # Real authentication with a per-run bootstrap administrator; the E2E specs log in with it. The server
+        # listens on loopback only. (The former config used keys the server does not know - server.port,
+        # storage.type - and auth.enabled: false, which the server refuses since authentication is mandatory.)
         run: |
-          # Create data directories
+          set -euo pipefail
           mkdir -p test-data
-          
-          # Create minimal config for testing
           cat > test-config.yaml <<EOF
           server:
-            port: 8080
-            host: localhost
+            addr: "127.0.0.1:8080"
           storage:
-            type: filesystem
-            path: ./test-data
+            backend: filesystem
+            data_dir: ./test-data
           database:
-            type: sqlite
+            driver: sqlite
             path: ./test-data/test.db
           auth:
-            enabled: false
+            enabled: true
+          # Rate limiting stays on; the budget covers a full run plus Playwright's CI retries (the default 300/min
+          # turns a retry into 429 noise that hides the original failure).
+          rate_limit:
+            enabled: true
+            requests_per_minute: 3000
           EOF
 
-          # Start server in background
-          ./bin/skill-registry -config test-config.yaml &
+          ADMIN_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$ADMIN_PASSWORD"
+          echo "SKILLFORGE_E2E_ADMIN_USER=e2e-admin" >> "$GITHUB_ENV"
+          echo "SKILLFORGE_E2E_ADMIN_PASSWORD=$ADMIN_PASSWORD" >> "$GITHUB_ENV"
+
+          SKILL_REGISTRY_INITIAL_ADMIN_USER=e2e-admin \
+          SKILL_REGISTRY_INITIAL_ADMIN_PASSWORD="$ADMIN_PASSWORD" \
+            ./bin/skill-registry -config test-config.yaml > test-data/server.log 2>&1 &
           SERVER_PID=$!
           echo "SERVER_PID=$SERVER_PID" >> $GITHUB_ENV
 
-          # Wait for server to be ready
-          timeout 30 sh -c 'until curl -s http://localhost:8080/healthz > /dev/null; do sleep 1; done'
+          if ! timeout 30 sh -c 'until curl -s --fail http://localhost:8080/healthz > /dev/null; do sleep 1; done'; then
+            cat test-data/server.log
+            exit 1
+          fi
+          curl --fail --silent http://localhost:8080/api/v1/capabilities | grep -q '"auth_enabled":true'
           echo "Server is ready"
 
       - name: Run Playwright tests
@@ -101,6 +115,7 @@ jobs:
           path: |
             skill-registry/test-results/
             skill-registry/playwright-report/
+            skill-registry/test-data/server.log
           retention-days: 7
 
       - name: Stop server

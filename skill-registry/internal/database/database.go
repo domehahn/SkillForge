@@ -21,7 +21,7 @@ func Open(driver, dsn string) (*sql.DB, error) {
 	}
 	switch strings.ToLower(driver) {
 	case DriverSQLite, "sqlite3":
-		db, err := sql.Open("sqlite3", dsn)
+		db, err := sql.Open("sqlite3", sqliteDSN(dsn))
 		if err != nil {
 			return nil, fmt.Errorf("open sqlite database: %w", err)
 		}
@@ -40,6 +40,23 @@ func Open(driver, dsn string) (*sql.DB, error) {
 	default:
 		return nil, fmt.Errorf("unsupported database driver %q", driver)
 	}
+}
+
+// sqlitePerConnectionParams are applied by the driver to EVERY pooled connection. busy_timeout and foreign_keys are
+// per-connection settings: setting them once with db.Exec configures only whichever pooled connection ran the
+// statement, so the other connections failed immediately with "database is locked" under concurrent writes and did
+// not enforce foreign keys. _txlock=immediate starts every transaction with BEGIN IMMEDIATE: a deferred
+// read-then-write transaction cannot upgrade its read lock once another connection committed (SQLITE_BUSY_SNAPSHOT,
+// which busy_timeout does not wait for), so e.g. a version delete failed with "database is locked" while token
+// last-used timestamps were written concurrently. An immediate transaction takes the write lock up front and waits.
+const sqlitePerConnectionParams = "_busy_timeout=5000&_foreign_keys=on&_synchronous=NORMAL&_txlock=immediate"
+
+// sqliteDSN adds the per-connection parameters unless the DSN already sets its own query parameters.
+func sqliteDSN(dsn string) string {
+	if strings.Contains(dsn, "?") {
+		return dsn
+	}
+	return dsn + "?" + sqlitePerConnectionParams
 }
 
 func configureSQLite(db *sql.DB) error {

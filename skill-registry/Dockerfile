@@ -31,7 +31,10 @@ RUN CGO_ENABLED=1 GOWORK=off go build -o /app/skforge ./cmd/skforge
 # Runtime image
 FROM alpine:3.21
 
-RUN apk add --no-cache ca-certificates sqlite-libs \
+# apk upgrade pulls security fixes published after the base image was built
+# (e.g. busybox 1.37.0-r15 for CVE-2026-140044); Trivy gates HIGH/CRITICAL.
+RUN apk upgrade --no-cache \
+    && apk add --no-cache ca-certificates sqlite-libs \
     && adduser -D -u 1001 -H -h /app registry
 
 WORKDIR /app

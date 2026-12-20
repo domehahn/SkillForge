@@ -127,7 +127,7 @@ components:
         signer_key_id: { type: string }
         status: { type: string, enum: [accepted, superseded, revoked] }
         status_reason: { type: string }
-        accepted_at: { type: string, format: date-time, description: Server clock, never earlier than a previous acceptance }
+        accepted_at: { type: string, format: date-time, description: "Server clock, never earlier than a previous acceptance" }
         accepted_by: { type: string }
 
     EvidenceListing:
@@ -1092,9 +1092,9 @@ paths:
               schema:
                 $ref: "#/components/schemas/EvidenceListing"
         "401": { description: Authentication required }
-        "403": { description: No consumer role in this namespace, or forensic requested by a non-administrator }
+        "403": { description: "No consumer role in this namespace, or forensic requested by a non-administrator" }
         "404": { description: Unknown version }
-        "410": { description: Version is yanked, rejected or its signer was revoked }
+        "410": { description: "Version is yanked, rejected or its signer was revoked" }
 
   /artifacts/{kind}/{namespace}/{name}/versions/{version}/evidence/{digest}:
     get:
@@ -1144,8 +1144,8 @@ paths:
         "401": { description: Authentication required }
         "403": { description: No consumer role in this namespace }
         "404": { description: Unknown version or digest }
-        "410": { description: Version withdrawn, evidence revoked or superseded }
-        "500": { description: INTEGRITY_FAILURE, stored bytes do not match the digest }
+        "410": { description: "Version withdrawn, evidence revoked or superseded" }
+        "500": { description: "INTEGRITY_FAILURE, stored bytes do not match the digest" }
 
   /artifacts/{kind}/{namespace}/{name}/resolve:
     get:
@@ -1372,7 +1372,7 @@ paths:
         "401": { description: Authentication required }
         "403": { description: No consumer role in this namespace }
         "404": { description: Unknown version or digest }
-        "410": { description: Version withdrawn, evidence revoked or superseded }
+        "410": { description: "Version withdrawn, evidence revoked or superseded" }
         "500": { description: INTEGRITY_FAILURE }
 
   /skills/{namespace}/{name}/resolve:

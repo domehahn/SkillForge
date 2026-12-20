@@ -78,8 +78,21 @@ jobs:
               (cd skpm && go test -count=1 -timeout 2m -tags e2e ./internal/attestation/... -run TestVerifyInteropsWithRealSkilBinary -v)
             fi
           else
+            # skpm's contract test starts the SkillForge binary itself (no config file, SKILL_REGISTRY_ADDR on
+            # 127.0.0.1) and publishes anonymously. SkillForge refuses to start without authentication unless the
+            # explicit loopback-only development switch is set; the child process inherits it from this
+            # environment. The switch is refused for non-loopback addresses and in production mode.
+            export SKILL_REGISTRY_AUTH_INSECURE_LOOPBACK_DEV=true
+            log="$RUNNER_TEMP/skillforge-e2e.log"
+            rc=0
             # Build first: even older consumer tests cannot turn build failure into a skip.
-            (cd skpm && (go test -count=1 -timeout 3m -tags e2e ./tests/integration/... -run TestSkillForgeE2E -v 2>/dev/null || go test -count=1 -timeout 3m -tags e2e ./... -run TestSkillForgeE2E -v))
+            (cd skpm && go test -count=1 -timeout 5m -tags e2e ./... -run TestSkillForgeE2E -v) 2>&1 | tee "$log" || rc=$?
+            # "no tests to run" exits 0: a consumer ref without the contract test must not report a PASS.
+            if ! grep -Eq -- '^--- PASS: TestSkillForgeE2E' "$log"; then
+              echo "::error::no passing TestSkillForgeE2E contract test for skpm@${{ matrix.consumer_ref }} (exit $rc); refusing to report compatibility"
+              exit 1
+            fi
+            exit "$rc"
           fi
       - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
         if: always()
