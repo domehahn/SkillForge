@@ -3,7 +3,7 @@ module github.com/skillforge/skill-registry
 go 1.27.5
 
 require (
-	github.com/domehahn/sklib v0.3.1-0.20261220212243-b478e4d3d4aa
+	github.com/domehahn/sklib v0.3.1-0.20261220213618-ef1a572a474b
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/lib/pq v1.12.3
 	github.com/mattn/go-sqlite3 v1.14.53
