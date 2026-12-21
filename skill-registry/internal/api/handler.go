@@ -408,7 +408,7 @@ func (h *Handler) Publish(w http.ResponseWriter, r *http.Request) {
 			writeTrustError(w, err, "PUBLISH_FAILED")
 		} else if strings.Contains(err.Error(), "already exists") {
 			WriteError(w, http.StatusConflict, "VERSION_EXISTS", err.Error())
-		} else if strings.Contains(err.Error(), "validation failed") {
+		} else if errors.Is(err, registry.ErrInvalidInput) || strings.Contains(err.Error(), "validation failed") {
 			WriteError(w, http.StatusBadRequest, "VALIDATION_FAILED", err.Error())
 		} else {
 			h.logger.Error("publish failed", "error", err)

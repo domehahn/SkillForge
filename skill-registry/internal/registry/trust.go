@@ -19,6 +19,9 @@ import (
 var (
 	// ErrSignatureRejected is returned when supplied provenance does not verify. Nothing is stored.
 	ErrSignatureRejected = errors.New("SIGNATURE_REJECTED")
+	// ErrInvalidInput: a publish request whose name, namespace or version is refused by validation (for example a version with build
+	// metadata, skillspec pre-release contract v1). A client error: the API answers 400, never 500.
+	ErrInvalidInput = errors.New("VALIDATION_FAILED")
 	// ErrWithdrawn is returned for yanked or rejected versions.
 	ErrWithdrawn = errors.New("VERSION_WITHDRAWN")
 	// ErrIntegrity is returned when stored bytes no longer match the recorded digest.
