@@ -86,13 +86,13 @@ type PublishOptions struct {
 func (r *Registry) Publish(ctx context.Context, namespace, name, version string, data []byte, packageType string, opts PublishOptions) (*metadata.SkillVersion, error) {
 	// Validate name and version
 	if err := validation.ValidateSkillName(name); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 	if err := validation.ValidateNamespace(namespace); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 	if err := validation.ValidatePublishVersion(version); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 
 	// Validate package using publish-grade rules. Production publish does not accept SKILL.md-only packages.
