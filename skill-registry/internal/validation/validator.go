@@ -128,6 +128,19 @@ func ValidateVersion(version string) error {
 	return nil
 }
 
+// ValidatePublishVersion is ValidateVersion plus the skillspec pre-release contract (docs/prerelease.md, contract version 1, section 1.2):
+// a version that is published carries no build metadata, because SemVer ignores build metadata for precedence and 1.0.0+a and 1.0.0+b would
+// be two artifacts under one version. Reads of versions published before contract version 1 still use ValidateVersion.
+func ValidatePublishVersion(version string) error {
+	if err := ValidateVersion(version); err != nil {
+		return err
+	}
+	if strings.Contains(version, "+") {
+		return fmt.Errorf("invalid version: build metadata is refused for published skill versions (skillspec docs/prerelease.md); publish %q under a new version", version)
+	}
+	return nil
+}
+
 func (v *Validator) ValidatePackage(data []byte, packageType string) (*ValidationResult, error) {
 	return v.ValidatePackageWithProfile(data, packageType, ProfileDefault)
 }
@@ -414,7 +427,7 @@ func (v *Validator) validateFiles(files []packageFile, result *ValidationResult)
 
 	versionText := strings.TrimSpace(string(versionFile.Content))
 	if hasVersion {
-		if err := ValidateVersion(versionText); err != nil {
+		if err := ValidatePublishVersion(versionText); err != nil {
 			result.addError("INVALID_VERSION", versionFile.Name, err.Error())
 		}
 	}
@@ -556,7 +569,7 @@ func validateManifest(s *spec.Skill, result *ValidationResult, requireCanonical 
 		if requireCanonical {
 			result.addError("MANIFEST_VERSION_REQUIRED", "skill.yaml", "skill.yaml version is required")
 		}
-	} else if err := ValidateVersion(s.Version); err != nil {
+	} else if err := ValidatePublishVersion(s.Version); err != nil {
 		result.addError("INVALID_VERSION", "skill.yaml", err.Error())
 	}
 	if requireCanonical {

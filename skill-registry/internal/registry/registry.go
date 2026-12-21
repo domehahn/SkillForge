@@ -91,7 +91,7 @@ func (r *Registry) Publish(ctx context.Context, namespace, name, version string,
 	if err := validation.ValidateNamespace(namespace); err != nil {
 		return nil, err
 	}
-	if err := validation.ValidateVersion(version); err != nil {
+	if err := validation.ValidatePublishVersion(version); err != nil {
 		return nil, err
 	}
 
