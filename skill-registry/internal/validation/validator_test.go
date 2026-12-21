@@ -611,3 +611,15 @@ name: partial-skill
 		})
 	}
 }
+
+func TestValidatePublishVersionRefusesBuildMetadata(t *testing.T) {
+	for v, ok := range map[string]bool{"1.0.0": true, "1.0.0-rc.1": true, "1.0.0+build.1": false, "1.0.0-rc.1+b": false, "v1.0.0": false} {
+		if err := ValidatePublishVersion(v); (err == nil) != ok {
+			t.Fatalf("%s: %v", v, err)
+		}
+	}
+	// reads of versions published before the contract stay possible
+	if err := ValidateVersion("1.0.0+build.1"); err != nil {
+		t.Fatal(err)
+	}
+}

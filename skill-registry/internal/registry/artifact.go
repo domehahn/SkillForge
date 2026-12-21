@@ -45,7 +45,7 @@ func (r *Registry) PublishArtifactWithProvenance(ctx context.Context, kind, name
 	if err := validation.ValidateSkillName(name); err != nil {
 		return nil, err
 	}
-	if err := validation.ValidateVersion(version); err != nil {
+	if err := validation.ValidatePublishVersion(version); err != nil {
 		return nil, err
 	}
 	if existing, err := r.repo.GetArtifactVersion(ctx, kind, namespace, name, version); err != nil {
