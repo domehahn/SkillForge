@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"fmt"
 	"log/slog"
-	"sort"
 	"strings"
 	"time"
 
@@ -254,15 +253,13 @@ func (r *Registry) StoragePing(ctx context.Context) error {
 func (r *Registry) calculateLatest(ctx context.Context, namespace, name, candidate string) (string, error) {
 	skill, err := r.repo.GetSkill(ctx, namespace, name)
 	if err != nil || skill == nil {
-		return candidate, err
+		return metadata.HighestStable([]string{candidate}), err
 	}
 	versions, err := r.repo.ListVersions(ctx, skill.ID)
 	if err != nil {
 		return "", err
 	}
-	all := append([]string{candidate}, versionsToStrings(versions)...)
-	sort.SliceStable(all, func(i, j int) bool { cmp, _ := spec.CompareVersionsSafe(all[i], all[j]); return cmp > 0 })
-	return all[0], nil
+	return metadata.HighestStable(append([]string{candidate}, versionsToStrings(versions)...)), nil
 }
 
 func versionsToStrings(versions []metadata.SkillVersion) []string {
@@ -458,6 +455,9 @@ func (r *Registry) SetDistTag(ctx context.Context, namespace, name, tag, version
 		return err
 	}
 	if err := validation.ValidateVersion(version); err != nil {
+		return err
+	}
+	if err := refuseLatestPreRelease(tag, version); err != nil {
 		return err
 	}
 	av, err := r.repo.GetArtifactVersion(ctx, metadata.ArtifactKindSkill, namespace, name, version)

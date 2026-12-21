@@ -344,18 +344,12 @@ func (r *Repository) DeleteArtifactVersion(ctx context.Context, kind, namespace,
 		return err
 	}
 
-	var latest sql.NullString
-	if err := tx.QueryRowContext(ctx, `
-		SELECT version FROM artifact_versions
-		WHERE artifact_id = ?
-		ORDER BY created_at DESC
-		LIMIT 1
-	`, artifactID).Scan(&latest); err != nil && err != sql.ErrNoRows {
+	remaining, err := queryStrings(ctx, tx, `SELECT version FROM artifact_versions WHERE artifact_id = ?`, artifactID)
+	if err != nil {
 		return err
 	}
-	nextLatest := ""
-	if latest.Valid {
-		nextLatest = latest.String
+	nextLatest := HighestStable(remaining)
+	if nextLatest != "" {
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO artifact_dist_tags (artifact_id, tag, version, updated_at, updated_by)
 			VALUES (?, 'latest', ?, ?, '')

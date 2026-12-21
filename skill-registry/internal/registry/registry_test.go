@@ -225,7 +225,7 @@ func createTestPackageVersion(t *testing.T, version string) []byte {
 		"skill.yaml":    "name: hello-skill\nnamespace: test\nversion: " + version + "\ndescription: A test skill.\nowners:\n  - test-team\nlicense: MIT\ncompatible_with:\n  - codex\nentrypoint: SKILL.md\nsecurity:\n  requires_network: false\n  requires_secrets: false\n  writes_files: false\n  runs_commands: false\n",
 		"CHANGELOG.md":  "# Changelog\n\n## " + version + "\n\n### Added\n- Initial test skill.\n",
 		"README.md":     "# README",
-		"manifest.json": `{"spec_version":1,"name":"hello-skill","namespace":"test","version":"` + version + `","entrypoint":"SKILL.md","compatible_with":["codex"],"package_type":"tgz","packaged_by":"skforge","packaged_at":"1970-01-01T00:00:00Z"}`,
+		"manifest.json": `{"spec_version":1,"name":"hello-skill","namespace":"test","version":"` + version + `","entrypoint":"SKILL.md","compatible_with":["codex"],"package_type":"tgz","packaged_by":"skforge","packaged_at":"1970-01-01T00:00:00Z","files":["CHANGELOG.md","README.md","SKILL.md","VERSION","checksums.txt","manifest.json","skill.yaml"]}`,
 		"checksums.txt": hex.EncodeToString(sum[:]) + "  SKILL.md\n",
 	}
 

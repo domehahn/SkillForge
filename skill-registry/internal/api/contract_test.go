@@ -113,7 +113,7 @@ func buildTgzPackage(t *testing.T, namespace, name, version string) []byte {
 		"CHANGELOG.md": fmt.Sprintf("# Changelog\n\n## %s\n\n### Added\n- initial\n", version),
 		"manifest.json": fmt.Sprintf(
 			`{"spec_version":1,"name":%q,"namespace":%q,"version":%q,"entrypoint":"SKILL.md",`+
-				`"compatible_with":["codex"],"package_type":"tgz","packaged_by":"skforge","packaged_at":"1970-01-01T00:00:00Z"}`,
+				`"compatible_with":["codex"],"package_type":"tgz","packaged_by":"skforge","packaged_at":"1970-01-01T00:00:00Z","files":["CHANGELOG.md","SKILL.md","VERSION","checksums.txt","manifest.json","skill.yaml"]}`,
 			name, namespace, version),
 		"checksums.txt": hex.EncodeToString(sum[:]) + "  SKILL.md\n",
 	}
@@ -150,7 +150,7 @@ func buildZipPackage(t *testing.T, namespace, name, version string) []byte {
 		"CHANGELOG.md": fmt.Sprintf("# Changelog\n\n## %s\n\n### Added\n- initial\n", version),
 		"manifest.json": fmt.Sprintf(
 			`{"spec_version":1,"name":%q,"namespace":%q,"version":%q,"entrypoint":"SKILL.md",`+
-				`"compatible_with":["codex"],"package_type":"zip","packaged_by":"skforge","packaged_at":"1970-01-01T00:00:00Z"}`,
+				`"compatible_with":["codex"],"package_type":"zip","packaged_by":"skforge","packaged_at":"1970-01-01T00:00:00Z","files":["CHANGELOG.md","SKILL.md","VERSION","checksums.txt","manifest.json","skill.yaml"]}`,
 			name, namespace, version),
 		"checksums.txt": hex.EncodeToString(sum[:]) + "  SKILL.md\n",
 	}
@@ -339,7 +339,7 @@ func TestPublishRejectsMissingChecksums(t *testing.T) {
 		"VERSION":       "1.0.0\n",
 		"skill.yaml":    "name: my-skill\nnamespace: test\nversion: 1.0.0\ndescription: t\nowners:\n  - t\nlicense: MIT\ncompatible_with:\n  - codex\nentrypoint: SKILL.md\nsecurity:\n  requires_network: false\n  requires_secrets: false\n  writes_files: false\n  runs_commands: false\n",
 		"CHANGELOG.md":  "# Changelog\n\n## 1.0.0\n\n### Added\n- init\n",
-		"manifest.json": `{"spec_version":1,"name":"my-skill","namespace":"test","version":"1.0.0","entrypoint":"SKILL.md","compatible_with":["codex"],"package_type":"tgz","packaged_by":"skforge","packaged_at":"1970-01-01T00:00:00Z"}`,
+		"manifest.json": `{"spec_version":1,"name":"my-skill","namespace":"test","version":"1.0.0","entrypoint":"SKILL.md","compatible_with":["codex"],"package_type":"tgz","packaged_by":"skforge","packaged_at":"1970-01-01T00:00:00Z","files":["CHANGELOG.md","SKILL.md","VERSION","checksums.txt","manifest.json","skill.yaml"]}`,
 		// checksums.txt intentionally omitted
 	}
 	pkg := buildTgzFromMap(t, files)

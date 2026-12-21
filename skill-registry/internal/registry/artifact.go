@@ -89,7 +89,7 @@ func (r *Registry) PublishArtifactWithProvenance(ctx context.Context, kind, name
 	}
 	artifact := &metadata.Artifact{
 		Kind: kind, Namespace: namespace, Name: name, Description: manifest.Metadata.Description,
-		LatestVersion: version, Visibility: manifest.Metadata.Visibility, Tags: manifest.Metadata.Tags,
+		LatestVersion: metadata.HighestStable([]string{version}), Visibility: manifest.Metadata.Visibility, Tags: manifest.Metadata.Tags,
 		Owners: manifest.Metadata.Owners,
 	}
 	if err := r.repo.CreateArtifact(ctx, artifact); err != nil {
@@ -272,6 +272,9 @@ func (r *Registry) DeleteArtifactVersion(ctx context.Context, kind, namespace, n
 
 func (r *Registry) PromoteArtifact(ctx context.Context, kind, namespace, name, version, channel, actor string) error {
 	if err := validation.ValidateDistTag(channel); err != nil {
+		return err
+	}
+	if err := refuseLatestPreRelease(channel, version); err != nil {
 		return err
 	}
 	artifact, err := r.repo.GetArtifact(ctx, kind, namespace, name)
@@ -625,21 +628,36 @@ func semverParts(version string) [3]int {
 	return result
 }
 
+// semverMatches reports whether version satisfies a floating reference ("", "*", "latest", ^x.y.z, ~x.y.z) or equals an exact one.
+// A pre-release is never selected by a floating reference (npm semantics): "", "*" and "latest" never match it, and a range matches it only
+// if the range base is itself a pre-release of the same MAJOR.MINOR.PATCH (^1.1.0-rc.1 matches 1.1.0-rc.2, not 1.2.0-rc.1). A pre-release
+// is reached by its exact version or by a dist-tag pointing at it, so a consumer of "latest" or "^1" never gets one by accident.
+// refuseLatestPreRelease keeps "latest" stable: a pre-release can carry any other channel (next, rc, beta) for the consumers that opt in to it.
+func refuseLatestPreRelease(tag, version string) error {
+	if tag == "latest" && spec.IsPreRelease(version) {
+		return fmt.Errorf("%w: the latest tag never names a pre-release (%s); use another channel such as next", ErrNotEligible, version)
+	}
+	return nil
+}
+
 func semverMatches(version, constraint string) bool {
 	if constraint == "" || constraint == "*" || constraint == "latest" {
-		return true
+		return !spec.IsPreRelease(version)
 	}
-	if strings.HasPrefix(constraint, "^") {
-		base := strings.TrimPrefix(constraint, "^")
+	if strings.HasPrefix(constraint, "^") || strings.HasPrefix(constraint, "~") {
+		base := constraint[1:]
 		v, b := semverParts(version), semverParts(base)
-		cmp, _ := spec.CompareVersionsSafe(version, base)
-		return v[0] == b[0] && cmp >= 0
-	}
-	if strings.HasPrefix(constraint, "~") {
-		base := strings.TrimPrefix(constraint, "~")
-		v, b := semverParts(version), semverParts(base)
-		cmp, _ := spec.CompareVersionsSafe(version, base)
-		return v[0] == b[0] && v[1] == b[1] && cmp >= 0
+		cmp, err := spec.CompareVersionsSafe(version, base)
+		if err != nil || cmp < 0 {
+			return false
+		}
+		if spec.IsPreRelease(version) && (!spec.IsPreRelease(base) || v != b) {
+			return false
+		}
+		if constraint[0] == '^' {
+			return v[0] == b[0]
+		}
+		return v[0] == b[0] && v[1] == b[1]
 	}
 	return version == constraint
 }

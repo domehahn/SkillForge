@@ -382,6 +382,13 @@ func (v *Validator) validateFiles(files []packageFile, result *ValidationResult)
 			if err := json.Unmarshal(pkgManifestFile.Content, &pm); err != nil {
 				result.addError("INVALID_MANIFEST_JSON", pkgManifestFile.Name, "manifest.json is not valid JSON: "+err.Error())
 			} else {
+				if len(pm.Files) == 0 {
+					// skpm before v2.5.0 wrote manifest.json without `files` (skillspec made it required later). The archive's own
+					// file list is what that field describes, so such packages stay publishable; the warning keeps it visible.
+					pm.Files = append([]string(nil), result.Files...)
+					result.addWarning("MANIFEST_JSON_FILES_DERIVED", pkgManifestFile.Name,
+						"manifest.json lists no files (written by skpm < 2.5.0); the archive's file list is used")
+				}
 				vr := validate.ValidatePackageManifest(pm, validate.Options{Strict: true})
 				for _, f := range vr.Findings {
 					if f.Severity == "error" {

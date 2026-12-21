@@ -42,7 +42,7 @@ func buildTestPackage(namespace, name, version string) ([]byte, error) {
 		"CHANGELOG.md": fmt.Sprintf("# Changelog\n\n## %s\n\n### Added\n- initial\n", version),
 		"manifest.json": fmt.Sprintf(
 			`{"spec_version":1,"name":%q,"namespace":%q,"version":%q,"entrypoint":"SKILL.md",`+
-				`"compatible_with":["codex"],"package_type":"tgz","packaged_by":"skforge","packaged_at":"1970-01-01T00:00:00Z"}`,
+				`"compatible_with":["codex"],"package_type":"tgz","packaged_by":"skforge","packaged_at":"1970-01-01T00:00:00Z","files":["CHANGELOG.md","SKILL.md","VERSION","checksums.txt","manifest.json","skill.yaml"]}`,
 			name, namespace, version),
 		"checksums.txt": hex.EncodeToString(sum[:]) + "  SKILL.md\n",
 	}
