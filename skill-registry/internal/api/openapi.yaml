@@ -141,7 +141,7 @@ components:
         namespace: { type: string }
         name: { type: string }
         version: { type: string }
-        type: { type: string, enum: [scan, provenance] }
+        type: { type: string, enum: [scan, provenance, evaluation] }
         digest: { type: string, description: "sha256: + hex sha256 of the exact envelope bytes" }
         payload_type: { type: string }
         subject_digest: { type: string, description: Package digest (hex) the evidence is bound to }
@@ -193,7 +193,7 @@ components:
           type: string
         usage:
           type: string
-          enum: [provenance, evidence]
+          enum: [provenance, evidence, evaluation]
         status:
           type: string
           enum: [active, retired, revoked]
@@ -940,10 +940,13 @@ paths:
       summary: Submit signed evidence
       description: |
         Submit a DSSE envelope. The registry verifies the Ed25519 signature against keys an
-        administrator registered for the namespace (usage `provenance` or `evidence`), binds the
+        administrator registered for the namespace (usage `provenance`, `evidence` or `evaluation`), binds the
         subject digest to the stored artifact and derives the status itself:
         `application/vnd.in-toto+json` drives `signature_status`,
-        `application/vnd.skil.security-evidence.v1+json` drives `scan_status`. Bodies carrying
+        `application/vnd.skil.security-evidence.v1+json` drives `scan_status`, and
+        `application/vnd.skeval.verified-evaluation.v1+json` (skeval Verified Evaluation, signed by a key of usage
+        `evaluation`, bound to the stored package digest and tree digest) is stored as the version's current
+        `evaluation` reference without changing either status; whether it counts is the admission gate's decision. Bodies carrying
         `signature_status` or `scan_status` are rejected. Evidence with a wrong subject, an unknown,
         retired, revoked or expired signer, a missing or past `expires_at`, or WARN/REVIEW/incomplete
         content is refused with 422 and changes nothing. Transitions follow the state machine in
@@ -972,7 +975,7 @@ paths:
                 properties:
                   type:
                     type: string
-                    enum: [provenance, scan]
+                    enum: [provenance, scan, evaluation]
                   signer_key_id:
                     type: string
                   signature_status:
@@ -1089,7 +1092,7 @@ paths:
       summary: List the evidence references of a version
       description: |
         Consumer-facing index of the immutable evidence references a version points at (`current.scan`,
-        `current.provenance`). Requires an authenticated token with the `read` scope AND a namespace role
+        `current.provenance`, `current.evaluation`). Requires an authenticated token with the `read` scope AND a namespace role
         that satisfies `consumer` (the dedicated `consumer` role, any of reader/publisher/maintainer/owner,
         or promoter) or an administrator. An unclaimed namespace has no consumers. Yanked, rejected and
         revoked versions answer `410`. Administrators may pass `forensic=true` (audited) to see every
@@ -1155,7 +1158,7 @@ paths:
           description: The stored DSSE envelope, byte for byte
           headers:
             X-Evidence-Digest: { schema: { type: string } }
-            X-Evidence-Type: { schema: { type: string, enum: [scan, provenance] } }
+            X-Evidence-Type: { schema: { type: string, enum: [scan, provenance, evaluation] } }
             X-Evidence-Signer-Key: { schema: { type: string } }
             X-Evidence-State: { schema: { type: string, enum: [accepted, superseded, revoked] } }
           content:
@@ -1789,7 +1792,7 @@ paths:
                   description: Base64 raw Ed25519 public key
                 usage:
                   type: string
-                  enum: [provenance, evidence]
+                  enum: [provenance, evidence, evaluation]
                 key_id:
                   type: string
                   description: Optional; must equal the derived id

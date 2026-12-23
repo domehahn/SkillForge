@@ -49,6 +49,7 @@ envelope, not a status. By payload type:
 
 - `application/vnd.in-toto+json`: provenance, drives `signature_status` (same checks as above).
 - `application/vnd.skil.security-evidence.v1+json`: skil security evidence v1, drives `scan_status`. The server checks signature (usage `evidence`), `evidence_digest`, subject digest, name/version if present, `issued_at` not in the future, mandatory `expires_at` (at most 90 days after issue), and derives `passed` only for `PASS`/`CLEAR`/complete/closure `SAFE` evidence with no high or critical findings. `FAIL`/`BLOCK`/high findings derive `failed`. Anything else (WARN, REVIEW, incomplete) is refused.
+- `application/vnd.skeval.verified-evaluation.v1+json`: skeval's Verified Evaluation (schema `skeval.verified-evaluation/v1`). The server checks the signature (usage `evaluation`, a key registered for no other usage verifies nothing here), that `verifier_key_id` is the signing key, that `subject.package_digest` is the stored archive and `subject.tree_digest` (and `artifact_digest`, if present) the tree of the stored archive, `verified_at` not in the future and a mandatory, unexpired `expires_at` at most 7 days after `verified_at`. It changes neither `signature_status` nor `scan_status` nor eligibility: it is stored as the version's `evaluation` evidence reference (a newer one supersedes it) and served by digest, so that an installer can forward it to the admission gate. Whether it counts (passed, coverage, harness adapter, model mode, pinned specification) is the gate's policy (skgate `assurance.require_evaluation`), not the registry's.
 
 Bodies carrying `signature_status` or `scan_status` are rejected (strict decoding). The
 generic `POST .../attestations` predicate store is kept for informational records; they
@@ -76,7 +77,7 @@ Promotion and tagging require `signature_status = verified` and a `passed`, unex
 
 Administrator-only, audited (`key.register`, `key.rotate`, `key.revoke` in the audit log):
 
-- `POST /namespaces/{ns}/keys` register `{public_key (base64 raw Ed25519), usage: provenance|evidence, not_after?, description?}`; the id is `sha256:` + hex sha256 of the raw key, the same as `skil key generate` prints.
+- `POST /namespaces/{ns}/keys` register `{public_key (base64 raw Ed25519), usage: provenance|evidence|evaluation, not_after?, description?}`; the id is `sha256:` + hex sha256 of the raw key, the same as `skil key generate` prints.
 - `POST /namespaces/{ns}/keys/rotate` `{key_id, new_public_key}` registers the replacement and retires the old key atomically; earlier verifications remain.
 - `POST /namespaces/{ns}/keys/revoke` `{key_id, reason}`: every version the key vouched for becomes `rejected`.
 - `GET /namespaces/{ns}/keys` lists public keys and their lifecycle.
@@ -165,7 +166,7 @@ tls:
 
 ## Trust anchors, delegation and key rotation
 
-Model: the trust anchor is the set of public keys an **administrator** registers per namespace (`provenance` and `evidence` usage, separate keys). There is no transitive delegation: a key vouches for nothing but artifacts of its own namespace, a publisher cannot register keys, and an evidence signing service or CI identity gets trust only by an administrator registering its key. "Delegating" signing to CI therefore means registering the CI key (preferably with `not_after`) and revoking it when the delegation ends. Cross-namespace trust, certificate chains and keyless identities are not implemented.
+Model: the trust anchor is the set of public keys an **administrator** registers per namespace (`provenance`, `evidence` and `evaluation` usage, separate keys). There is no transitive delegation: a key vouches for nothing but artifacts of its own namespace, a publisher cannot register keys, and an evidence signing service or CI identity gets trust only by an administrator registering its key. "Delegating" signing to CI therefore means registering the CI key (preferably with `not_after`) and revoking it when the delegation ends. Cross-namespace trust, certificate chains and keyless identities are not implemented.
 
 Rotation: `POST /namespaces/{ns}/keys/rotate {key_id, new_public_key, overlap_hours}` registers the replacement and retires the old key in one transaction. `overlap_hours` (0..720, default 0) keeps the retired key usable for **new** submissions until `now + overlap` (never beyond its own `not_after`) so signers can switch without a flag day; afterwards it verifies nothing new. Everything the old key verified before stays valid and retrievable (retired is not revoked); a retired key can still be revoked, which rejects what it vouched for. A key id is registered once per namespace and never revived. Recommended procedure: register/rotate in, switch the signer, wait for the overlap to elapse, optionally revoke.
 

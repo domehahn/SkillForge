@@ -307,8 +307,10 @@ func transitionKeyTx(ctx context.Context, tx *sql.Tx, namespace, keyID, to, reas
 		scans = append(scans, v)
 	}
 	scanRows.Close()
-	// Evidence this key signed is no longer served to consumers. The envelope stays untouched.
-	if _, err := tx.ExecContext(ctx, `UPDATE evidence_refs SET status = 'revoked', status_reason = ? WHERE namespace = ? AND signer_key_id = ? AND status IN ('accepted', 'superseded')`,
+	// Evidence this key signed is no longer served to consumers. The envelope stays untouched. Only accepted references move: a superseded one is
+	// already terminal (it is never served, and the store refuses to change a non-accepted state), so including it aborted the whole revocation
+	// for any key that had signed evidence that was later superseded.
+	if _, err := tx.ExecContext(ctx, `UPDATE evidence_refs SET status = 'revoked', status_reason = ? WHERE namespace = ? AND signer_key_id = ? AND status = 'accepted'`,
 		"signing key revoked: "+reason, namespace, keyID); err != nil {
 		return nil, err
 	}
