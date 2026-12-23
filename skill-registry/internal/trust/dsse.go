@@ -24,6 +24,8 @@ const (
 
 	UsageProvenance = "provenance"
 	UsageEvidence   = "evidence"
+	// UsageEvaluation keys are skeval evaluation verifiers: they sign Verified Evaluations (PayloadTypeVerifiedEvaluationV1) and nothing else.
+	UsageEvaluation = "evaluation"
 
 	KeyStatusActive  = "active"
 	KeyStatusRetired = "retired"

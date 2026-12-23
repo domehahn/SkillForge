@@ -212,6 +212,21 @@ func (r *Registry) SubmitSignedEvidence(ctx context.Context, kind, namespace, na
 			return fail(err)
 		}
 		att.Type, att.SignerKeyID, out.Type, out.SignerKeyID = "scan", res.KeyID, "scan", res.KeyID
+	case trust.PayloadTypeVerifiedEvaluationV1:
+		// skeval's Verified Evaluation is stored and served next to the scan evidence (skpm forwards it to skgate, which decides whether it
+		// counts). It never changes signature_status, scan_status or eligibility.
+		tree, err := r.storedTree(v)
+		if err != nil {
+			return fail(fmt.Errorf("%w: %v", ErrSignatureRejected, err))
+		}
+		res, err := trust.VerifyVerifiedEvaluation(env, keys, trust.EvaluationSubject{DigestHex: v.DigestSHA256, Tree: tree}, now)
+		if err != nil {
+			return fail(fmt.Errorf("%w: %v", ErrSignatureRejected, err))
+		}
+		if err := r.repo.ApplyEvaluationEvidence(ctx, kind, namespace, name, version, v.DigestSHA256, res.KeyID, raw, now, actor); err != nil {
+			return fail(err)
+		}
+		att.Type, att.SignerKeyID, out.Type, out.SignerKeyID = metadata.EvidenceTypeEvaluation, res.KeyID, metadata.EvidenceTypeEvaluation, res.KeyID
 	default:
 		return fail(fmt.Errorf("unsupported payload type %q", env.PayloadType))
 	}
@@ -247,8 +262,8 @@ func (r *Registry) newTrustedKey(namespace, publicKey, usage, description string
 	if err := validation.ValidateNamespace(namespace); err != nil {
 		return nil, err
 	}
-	if usage != trust.UsageProvenance && usage != trust.UsageEvidence {
-		return nil, fmt.Errorf("usage must be %q or %q", trust.UsageProvenance, trust.UsageEvidence)
+	if usage != trust.UsageProvenance && usage != trust.UsageEvidence && usage != trust.UsageEvaluation {
+		return nil, fmt.Errorf("usage must be %q, %q or %q", trust.UsageProvenance, trust.UsageEvidence, trust.UsageEvaluation)
 	}
 	pub, err := trust.ParsePublicKey(publicKey)
 	if err != nil {

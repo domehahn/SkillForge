@@ -80,6 +80,20 @@ func (r *Registry) eligibility(ctx context.Context, v *metadata.ArtifactVersion)
 	return e, nil
 }
 
+// isCurrentRef reports whether ref is the reference of its type the version currently points at: the scan and provenance references recorded
+// in the version's trust state, and the single accepted evaluation reference (a newer one supersedes it).
+func isCurrentRef(v *metadata.ArtifactVersion, ref *metadata.EvidenceRef) bool {
+	switch ref.Type {
+	case metadata.EvidenceTypeScan:
+		return v.Trust != nil && ref.Digest == v.Trust.ScanEvidenceRef
+	case metadata.EvidenceTypeProvenance:
+		return v.Trust != nil && ref.Digest == v.Trust.ProvenanceRef
+	case metadata.EvidenceTypeEvaluation:
+		return ref.Status == metadata.EvidenceAccepted
+	}
+	return false
+}
+
 // requireEligible returns the accepted evidence reference or ErrNotEligible.
 func (r *Registry) requireEligible(ctx context.Context, v *metadata.ArtifactVersion) (*metadata.EvidenceRef, error) {
 	e, err := r.eligibility(ctx, v)
@@ -217,8 +231,7 @@ func (r *Registry) ListEvidence(ctx context.Context, kind, namespace, name, vers
 	}
 	out := &EvidenceListing{Current: map[string]metadata.EvidenceRef{}}
 	for _, ref := range all {
-		current := v.Trust != nil && ((ref.Type == metadata.EvidenceTypeScan && ref.Digest == v.Trust.ScanEvidenceRef) ||
-			(ref.Type == metadata.EvidenceTypeProvenance && ref.Digest == v.Trust.ProvenanceRef))
+		current := isCurrentRef(v, &ref)
 		if current && ref.Status == metadata.EvidenceAccepted && ref.SubjectDigest == v.DigestSHA256 {
 			out.Current[ref.Type] = ref
 		}
@@ -263,8 +276,7 @@ func (r *Registry) GetEvidence(ctx context.Context, kind, namespace, name, versi
 		if ref.Status != metadata.EvidenceAccepted {
 			return nil, nil, fmt.Errorf("%w: evidence is %s (%s)", ErrEvidenceGone, ref.Status, ref.StatusReason)
 		}
-		current := v.Trust != nil && ((ref.Type == metadata.EvidenceTypeScan && ref.Digest == v.Trust.ScanEvidenceRef) ||
-			(ref.Type == metadata.EvidenceTypeProvenance && ref.Digest == v.Trust.ProvenanceRef))
+		current := isCurrentRef(v, ref)
 		if !current {
 			return nil, nil, fmt.Errorf("%w: evidence is not the reference this version currently points at", ErrEvidenceGone)
 		}

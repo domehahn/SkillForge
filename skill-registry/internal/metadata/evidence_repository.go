@@ -18,6 +18,9 @@ import (
 const (
 	EvidenceTypeScan       = "scan"
 	EvidenceTypeProvenance = "provenance"
+	// EvidenceTypeEvaluation is a skeval Verified Evaluation. The current one of a version is its single accepted evaluation reference: a new
+	// one supersedes the previous one (ApplyEvaluationEvidence).
+	EvidenceTypeEvaluation = "evaluation"
 )
 
 // Evidence reference states. Only "accepted" references are served to consumers.
@@ -215,6 +218,29 @@ func storeProvenanceRef(ctx context.Context, db execer, kind, namespace, name, v
 	_, err = db.ExecContext(ctx, `UPDATE version_trust SET provenance_ref = ? WHERE kind = ? AND namespace = ? AND name = ? AND version = ?`,
 		stored.Digest, kind, namespace, name, version)
 	return err
+}
+
+// ApplyEvaluationEvidence stores a verified skeval Verified Evaluation for a version and supersedes the evaluation reference it replaces, in
+// one transaction. It does not touch the version's signature or scan state.
+func (r *Repository) ApplyEvaluationEvidence(ctx context.Context, kind, namespace, name, version, subjectDigestHex, signer string, raw []byte, at time.Time, actor string) error {
+	return retryBusy(func() error {
+		tx, err := r.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		ref, _, err := insertEvidenceRef(ctx, tx, &EvidenceRef{Kind: kind, Namespace: namespace, Name: name, Version: version, Type: EvidenceTypeEvaluation,
+			PayloadType: "application/vnd.skeval.verified-evaluation.v1+json", SubjectDigest: subjectDigestHex, SignerKeyID: signer, AcceptedAt: at, AcceptedBy: actor, Envelope: raw})
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE evidence_refs SET status = 'superseded', status_reason = ?
+			WHERE kind = ? AND namespace = ? AND name = ? AND version = ? AND ref_type = ? AND digest <> ? AND status = 'accepted'`,
+			"superseded by "+ref.Digest, kind, namespace, name, version, EvidenceTypeEvaluation, ref.Digest); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
 }
 
 // ---- migration of existing deployments ----
