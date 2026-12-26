@@ -357,6 +357,17 @@ func (v *Validator) validateFiles(files []packageFile, result *ValidationResult)
 			result.Readme = string(skillFile.Content)
 		}
 	}
+	// A skill package is a skill by its own contract (kind.go): a package that declares a hook, or whose kind cannot be read unambiguously,
+	// is never validated, packaged or published as a skill.
+	contents := make(map[string][]byte, len(byPath))
+	for p, f := range byPath {
+		contents[p] = f.Content
+	}
+	if declared, err := readDeclaredPackage(contents); err != nil {
+		result.addError("INVALID_KIND", "", err.Error())
+	} else if err := checkRouteKind(declared, packageKindSkill); err != nil {
+		result.addError("NOT_A_SKILL", declared.File, err.Error()+"; publish it with /api/v1/artifacts/hook/{namespace}/{name}/versions/{version}")
+	}
 	manifestFile, hasManifest := findByBase(byPath, "skill.yaml")
 	versionFile, hasVersion := findByBase(byPath, "VERSION")
 	changelogFile, hasChangelog := findByBase(byPath, "CHANGELOG.md")

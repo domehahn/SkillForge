@@ -25,6 +25,34 @@ audited desired-state workflow; a separate controller owns reconciliation.
 Container images must be digest-pinned. Credentials belong in secret
 references, not literal manifest environment values.
 
+## Hook packages (`kind: hook`)
+
+A hook is its own artifact kind, not a skill with a different name
+(skillspec decision D3, `docs/artifact-kinds.md` there).
+
+- A package whose `skill.yaml` declares `kind: hook` is accepted only on the
+  hook route (`/api/v1/artifacts/hook/{namespace}/{name}/versions/{version}`).
+  The skill routes, `skforge validate` and `skforge package` refuse it
+  (`NOT_A_SKILL`). A package that declares `kind: skill` is refused on the
+  hook route. The kind is read strictly: two contract files that disagree, an
+  unknown kind, a `hook:` block without `kind: hook` or a manifest that cannot
+  be read unambiguously are refused (`INVALID_KIND`); nothing is guessed.
+- The hook contract (`hook.events`, `hook.input_contracts`,
+  `hook.output_contract`, `hook.command`, `hook.timeout_seconds`) is validated
+  at publish. `hook.command[0]` must be a regular file inside the package.
+  Without an `artifact.yaml` the registry derives the v2 hook manifest from
+  the contract; with one, `spec.hook` must not contradict the contract.
+- Signed security evidence is bound to the kind: evidence whose
+  `subject.artifact_type` is `hook-package` is accepted only for a hook
+  version, and a hook version accepts nothing else. Skill versions keep
+  accepting `skill-package`, `compiled-skill` and an absent type. All other
+  evidence checks (digest, tree digest, signer, freshness, completeness) are
+  unchanged and identical for both kinds.
+
+A hook that is published with an `artifact.yaml` only (no `skill.yaml` with
+`kind: hook`) is stored as before, but the scanner cannot issue
+`hook-package` evidence for it, so it can never be admitted for execution.
+
 ## Manifest
 
 Every generic artifact contains an `artifact.yaml`:
