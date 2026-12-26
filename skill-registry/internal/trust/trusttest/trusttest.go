@@ -85,6 +85,8 @@ type EvidenceOpts struct {
 	// Skill and SBOM are the signed members skil emits outside evidence_digest (skil.skill-declaration/v1, skil.skill-bom/v1).
 	Skill map[string]interface{}
 	SBOM  map[string]interface{}
+	// ArtifactType is the signed subject.artifact_type; empty means "compiled-skill" (the value these fixtures always carried).
+	ArtifactType string
 }
 
 // PassingEvidence returns options describing a clean, complete scan valid for 24h from issued.
@@ -98,7 +100,11 @@ func (s *Signer) Evidence(o EvidenceOpts) trust.Envelope { return s.EvidenceAs(o
 
 // EvidenceAs is Evidence with an explicit claimed key id.
 func (s *Signer) EvidenceAs(o EvidenceOpts, keyID string) trust.Envelope {
-	subject := map[string]string{"digest": "sha256:" + o.DigestHex, "artifact_type": "compiled-skill"}
+	artifactType := o.ArtifactType
+	if artifactType == "" {
+		artifactType = "compiled-skill"
+	}
+	subject := map[string]string{"digest": "sha256:" + o.DigestHex, "artifact_type": artifactType}
 	if o.Name != "" {
 		subject["name"] = o.Name
 	}
@@ -154,7 +160,7 @@ func (s *Signer) EvidenceAs(o EvidenceOpts, keyID string) trust.Envelope {
 		Risk            orderedRisk         `json:"risk"`
 		Complete        bool                `json:"complete"`
 		IssuedAt        string              `json:"issued_at"`
-	}{"1.0", "skil", "test", orderedSubject{"sha256:" + o.DigestHex, "compiled-skill", o.Name, o.Version, o.TreeDigest},
+	}{"1.0", "skil", "test", orderedSubject{"sha256:" + o.DigestHex, artifactType, o.Name, o.Version, o.TreeDigest},
 		orderedScan{o.Status, o.Verdict, 0, o.High, 0, 0},
 		orderedVerification{false, []string{"verification evidence unavailable in scan result"}},
 		orderedAssurance{o.Closure, "FULL", 1.0}, []string{}, orderedRisk{0, "UNVERIFIED"}, o.Complete, o.Issued.UTC().Format(time.RFC3339)})

@@ -66,8 +66,27 @@ func (v *Validator) ValidateArtifactPackage(data []byte, packageType, expectedKi
 	if err != nil {
 		return nil, nil, err
 	}
+	// The package's own contract decides what it may be published as (kind.go): never a hook as a skill, never a skill as a hook.
+	declared, err := readDeclaredPackage(files)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := checkRouteKind(declared, expectedKind); err != nil {
+		return nil, nil, err
+	}
 	var manifest metadata.ArtifactManifest
-	if content, ok := files["artifact.yaml"]; ok {
+	_, hasYAML := files["artifact.yaml"]
+	_, hasYML := files["artifact.yml"]
+	if expectedKind == metadata.ArtifactKindHook && declared.Kind == packageKindHook && !hasYAML && !hasYML {
+		// A supply-chain hook package (skpm/skil form): the registry manifest is derived from the package contract.
+		manifest = metadata.ArtifactManifest{
+			APIVersion: "skillforge.dev/v2",
+			Kind:       metadata.ArtifactKindHook,
+			Metadata: metadata.ArtifactMetadata{Name: declared.Name, Namespace: declared.Namespace, Version: declared.Version,
+				Description: declared.Description, Tags: declared.Tags, Owners: declared.Owners},
+			Spec: metadata.ArtifactSpec{Entrypoint: declared.File},
+		}
+	} else if content, ok := files["artifact.yaml"]; ok {
 		if err := yaml.Unmarshal(content, &manifest); err != nil {
 			return nil, nil, fmt.Errorf("invalid artifact.yaml: %w", err)
 		}
@@ -122,6 +141,11 @@ func (v *Validator) ValidateArtifactPackage(data []byte, packageType, expectedKi
 	}
 	if _, ok := findArtifactFile(files, manifest.Spec.Entrypoint); !ok {
 		return nil, nil, fmt.Errorf("entrypoint %q not found", manifest.Spec.Entrypoint)
+	}
+	if expectedKind == metadata.ArtifactKindHook {
+		if err := bindHookSpec(&manifest, declared); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	var warnings []string
@@ -318,8 +342,26 @@ func validateHook(m *metadata.ArtifactManifest) error {
 	if s == nil {
 		return fmt.Errorf("hook artifact must have a spec.hook block")
 	}
-	if !oneOf(s.Event, "session-start", "session-end", "pre-tool", "post-tool", "stop", "notification", "pre-commit", "post-commit") {
-		return fmt.Errorf("unsupported spec.hook.event %q", s.Event)
+	// A hook names its trigger either as the registry's own `event` or, for a supply-chain hook package, as the contract's `events`.
+	if s.Event != "" || len(s.Events) == 0 {
+		if !oneOf(s.Event, "session-start", "session-end", "pre-tool", "post-tool", "stop", "notification", "pre-commit", "post-commit") {
+			return fmt.Errorf("unsupported spec.hook.event %q", s.Event)
+		}
+	}
+	if len(s.Events) > 32 {
+		return fmt.Errorf("spec.hook.events must have at most 32 entries")
+	}
+	seenEvents := map[string]bool{}
+	for _, e := range s.Events {
+		if len(e) > 64 || !hookEventRE.MatchString(e) || seenEvents[e] {
+			return fmt.Errorf("invalid or repeated spec.hook.events entry %q", e)
+		}
+		seenEvents[e] = true
+	}
+	for _, c := range append(append([]string(nil), s.InputContracts...), s.OutputContract) {
+		if c != "" && (len(c) > 96 || !hookContractRE.MatchString(c)) {
+			return fmt.Errorf("spec.hook contract name %q must be <Name>/v<N>", c)
+		}
 	}
 	if len(s.Command) == 0 && s.Image == "" {
 		return fmt.Errorf("spec.hook.command or spec.hook.image is required")
