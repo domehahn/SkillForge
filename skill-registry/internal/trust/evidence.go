@@ -120,6 +120,31 @@ type EvidenceSubject struct {
 	Policy *NamespacePolicy
 	// Provenance is what the server verified from the version's provenance (nil: the version is unsigned).
 	Provenance *ProvenanceFacts
+	// Kind is the artifact kind the version is stored under. The signed subject.artifact_type must fit it (checkArtifactType).
+	Kind string
+}
+
+// Signed subject.artifact_type values of skil evidence (skillspec docs/artifact-kinds.md): hook-package is a hook, skill-package and the
+// older compiled-skill are a skill.
+const (
+	artifactTypeHookPackage   = "hook-package"
+	artifactTypeSkillPackage  = "skill-package"
+	artifactTypeCompiledSkill = "compiled-skill"
+)
+
+// checkArtifactType binds the kind the scanner signed to the kind the registry stores the version under, in both directions: hook evidence
+// is accepted for a hook artifact only, a hook artifact accepts hook evidence only, and a skill artifact accepts skill evidence only. The
+// admission (skgate) derives the artifact kind from this signed member, so evidence of the other kind must never be served for a version.
+func checkArtifactType(artifactType, kind string) error {
+	switch {
+	case artifactType == artifactTypeHookPackage && kind != "hook":
+		return fmt.Errorf("evidence is for a hook package (subject.artifact_type %q) but the version is stored as %q", artifactType, kind)
+	case kind == "hook" && artifactType != artifactTypeHookPackage:
+		return fmt.Errorf("the version is a hook but the evidence subject.artifact_type is %q, not %q", artifactType, artifactTypeHookPackage)
+	case kind == "skill" && artifactType != "" && artifactType != artifactTypeSkillPackage && artifactType != artifactTypeCompiledSkill:
+		return fmt.Errorf("the version is a skill but the evidence subject.artifact_type is %q", artifactType)
+	}
+	return nil
 }
 
 // VerifyEvidence verifies skil security evidence v1 and derives the scan status
@@ -152,6 +177,9 @@ func VerifyEvidence(env *Envelope, keys []Key, subject EvidenceSubject, now time
 	}
 	if ev.Subject.Version != "" && subject.Version != "" && ev.Subject.Version != subject.Version {
 		return nil, fmt.Errorf("evidence subject version %q does not match %q", ev.Subject.Version, subject.Version)
+	}
+	if err := checkArtifactType(ev.Subject.ArtifactType, subject.Kind); err != nil {
+		return nil, err
 	}
 	if err := bindTreeAndDeclaration(&ev, subject); err != nil {
 		return nil, err

@@ -191,7 +191,12 @@ type InstructionsSpec struct {
 }
 
 type HookSpec struct {
-	Event            string            `json:"event" yaml:"event"`
+	Event string `json:"event" yaml:"event"`
+	// Events, InputContracts and OutputContract are the hook contract of a supply-chain hook package (skillspec docs/artifact-kinds.md:
+	// skill.yaml `kind: hook`). They are taken from the package contract; an artifact.yaml that states them must agree with it.
+	Events           []string          `json:"events,omitempty" yaml:"events,omitempty"`
+	InputContracts   []string          `json:"input_contracts,omitempty" yaml:"input_contracts,omitempty"`
+	OutputContract   string            `json:"output_contract,omitempty" yaml:"output_contract,omitempty"`
 	Matcher          string            `json:"matcher,omitempty" yaml:"matcher,omitempty"`
 	Command          []string          `json:"command,omitempty" yaml:"command,omitempty"`
 	Image            string            `json:"image,omitempty" yaml:"image,omitempty"`

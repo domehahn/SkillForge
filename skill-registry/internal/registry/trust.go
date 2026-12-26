@@ -191,7 +191,7 @@ func (r *Registry) SubmitSignedEvidence(ctx context.Context, kind, namespace, na
 		}
 		att.Type, att.SignerKeyID, out.Type, out.SignerKeyID = "provenance", res.KeyID, "provenance", res.KeyID
 	case trust.PayloadTypeEvidenceV1:
-		subject := trust.EvidenceSubject{DigestHex: v.DigestSHA256, Name: name, Version: version, Namespace: namespace, Policy: r.policyFor(namespace)}
+		subject := trust.EvidenceSubject{DigestHex: v.DigestSHA256, Name: name, Version: version, Namespace: namespace, Policy: r.policyFor(namespace), Kind: kind}
 		// The registry binds the evidence to the tree of the bytes it stores (skillspec tree digest). A package whose tree the spec refuses
 		// gets no evidence at all: no consumer could install it.
 		tree, err := r.storedTree(v)
